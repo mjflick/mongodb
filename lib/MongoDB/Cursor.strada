@@ -1,0 +1,194 @@
+/*
+ This file is part of mongodb, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+MongoDB::Cursor - the documents that MongoDB found
+
+=head1 SYNOPSIS
+
+    use MongoDB;
+    my $c = MongoDB->connect("mongodb://localhost:27017")->ns("shop.books")->find({});
+    $c->sort({ year => -1, title => 1 })->limit(10)->fields({ title => 1 });
+    while (defined(my $d = $c->next())) { say($d->{"title"}); }
+
+=head1 DESCRIPTION
+
+From find(), aggregate() and others of L<MongoDB::Collection>. The documents come in pieces, so also a very large answer needs little memory.
+
+=over 4
+
+=item next()
+
+The next document as a hash reference, or undef at the end.
+
+=item has_next()
+
+=item all()
+
+A list of all that are left.
+
+=item sort(FIELDS), limit(N), skip(N), batch_size(N), fields(PROJECTION), hint(INDEX), max_time_ms(N)
+
+Only for find(), before the first document. They give the cursor back.
+
+=item reset()
+
+To the beginning: the search is made again. Only for find().
+
+=back
+
+A cursor that is not read to the end is closed on the server when the object goes away.
+
+=head1 SEE ALSO
+
+L<MongoDB>
+
+=cut
+
+package MongoDB::Cursor;
+
+use JSON;
+use MongoDB;
+
+# COMMAND gives a cursor in its answer
+func from_command(str $class, scalar $client, str $db, str $what, scalar $command, int $mode = 1, int $batch = 0) scalar {
+    my hash %s = ("client" => $client, "db" => $db, "what" => $what, "command" => $command, "mode" => $mode, "find" => undef, "batch" => $batch, "id" => 0, "coll" => "", "page" => [], "at" => 0, "begun" => 0, "limit" => 0, "seen" => 0, "pid" => core::getpid());
+    my $c = bless(\%s, $class);
+    begin($c);
+    return $c;
+}
+
+func from_find(str $class, scalar $client, str $db, str $coll, scalar $o) scalar {
+    my hash %s = ("client" => $client, "db" => $db, "what" => "find in " . $db . "." . $coll, "command" => undef, "mode" => 1, "find" => $o, "batch" => 0, "id" => 0, "coll" => $coll, "page" => [], "at" => 0, "begun" => 0, "limit" => 0, "seen" => 0, "pid" => core::getpid());
+    return bless(\%s, $class);
+}
+
+func from_list(str $class, scalar $list) scalar {
+    my hash %s = ("page" => $list, "at" => 0, "begun" => 1, "find" => undef, "id" => 0, "limit" => 0, "seen" => 0, "pid" => core::getpid());
+    return bless(\%s, $class);
+}
+
+private func option(scalar $self, str $k, scalar $v) scalar {
+    if (!defined($self->{"find"})) { MongoDB::problem("only a cursor of find() has this"); }
+    if ($self->{"begun"}) { MongoDB::problem("the search has begun already"); }
+    $self->{"find"}->{$k} = $v;
+    return $self;
+}
+
+private func number(scalar $n, str $what, int $min) int {
+    if ("" . ($n // "") !~ /^-?\d{1,18}$/ || int($n) < $min) { MongoDB::problem($what . " must be a whole number, not '" . ($n // "undef") . "'"); }
+    return int($n);
+}
+
+func sort(scalar $self, scalar $fields) scalar { return option($self, "sort", $fields); }
+func fields(scalar $self, scalar $p) scalar { return option($self, "projection", $p); }
+func hint(scalar $self, scalar $index) scalar { return option($self, "hint", $index); }
+func limit(scalar $self, scalar $n) scalar { return option($self, "limit", $n); }
+func skip(scalar $self, scalar $n) scalar { return option($self, "skip", $n); }
+func batch_size(scalar $self, scalar $n) scalar { return option($self, "batchSize", $n); }
+func max_time_ms(scalar $self, scalar $n) scalar { return option($self, "maxTimeMS", $n); }
+
+private func begin(scalar $self) void {
+    if ($self->{"begun"}) { return; }
+    my $o = $self->{"find"};
+    if (defined($o)) {
+        my array @c = ("find", $self->{"coll"});
+        foreach my str $k (keys(%{$o})) {
+            if (!defined($o->{$k})) { next; }
+            my $v = $o->{$k};
+            if ($k eq "limit") {
+                my int $n = number($v, "limit", -2147483647);
+                if ($n < 0) { $n = 0 - $n; push(@c, "singleBatch", JSON::true()); }
+                if (!$n) { next; }
+                $self->{"limit"} = $n;
+                $v = $n;
+            } elsif ($k eq "skip" || $k eq "maxTimeMS") { $v = number($v, $k, 0); }
+            elsif ($k eq "batchSize") { $v = number($v, $k, 0); if (!$v) { next; } $self->{"batch"} = $v; }
+            push(@c, $k, $v);
+        }
+        $self->{"command"} = \@c;
+    }
+    my $r = $self->{"client"}->command($self->{"db"}, $self->{"what"}, $self->{"command"}, $self->{"mode"});
+    take($self, $r, "firstBatch");
+    $self->{"begun"} = 1;
+}
+
+private func take(scalar $self, scalar $r, str $k) void {
+    my $c = $r->{"cursor"};
+    if (ref($c) ne "HASH" || ref($c->{$k}) ne "ARRAY") { MongoDB::problem($self->{"what"} . ": the answer has no cursor"); }
+    $self->{"page"} = $c->{$k};
+    $self->{"at"} = 0;
+    $self->{"seen"} += scalar(@{$c->{$k}});
+    $self->{"id"} = $c->{"id"} // 0;
+    my str $ns = "" . ($c->{"ns"} // "");
+    $self->{"coll"} = substr($ns, index($ns, ".") + 1);
+}
+
+func has_next(scalar $self) int {
+    begin($self);
+    while ($self->{"at"} >= scalar(@{$self->{"page"}})) {
+        if (!$self->{"id"}) { return 0; }
+        my array @c = ("getMore", MongoDB::long($self->{"id"}), "collection", $self->{"coll"});
+        my int $n = $self->{"batch"};
+        my int $left = $self->{"limit"} - $self->{"seen"};
+        if ($self->{"limit"} && (!$n || $left < $n)) { $n = $left; }
+        if ($n > 0) { push(@c, "batchSize", $n); }
+        my $r = undef;
+        try { $r = $self->{"client"}->command($self->{"db"}, $self->{"what"}, \@c, 0); }
+        catch ($e) { $self->{"id"} = 0; $self->{"page"} = []; $self->{"at"} = 0; throw $e; }
+        take($self, $r, "nextBatch");
+    }
+    return 1;
+}
+
+func next(scalar $self) scalar {
+    if ($self->{"at"} >= scalar(@{$self->{"page"}}) && !$self->has_next()) { return undef; }
+    $self->{"at"}++;
+    return $self->{"page"}->[$self->{"at"} - 1];
+}
+
+func all(scalar $self) array {
+    my array @r = ();
+    while ($self->has_next()) {
+        my $p = $self->{"page"};
+        for (my int $i = $self->{"at"}; $i < scalar(@{$p}); $i++) { push(@r, $p->[$i]); }
+        $self->{"at"} = scalar(@{$p});
+    }
+    return @r;
+}
+
+func reset(scalar $self) scalar {
+    if (!defined($self->{"find"})) { MongoDB::problem("only a cursor of find() has this"); }
+    close_it($self);
+    $self->{"page"} = [];
+    $self->{"at"} = 0;
+    $self->{"seen"} = 0;
+    $self->{"begun"} = 0;
+    return $self;
+}
+
+private func close_it(scalar $self) void {
+    if (!$self->{"id"} || $self->{"pid"} != core::getpid()) { return; }
+    my int $id = $self->{"id"};
+    $self->{"id"} = 0;
+    # an object can go away while the client is waiting for an answer
+    if (!$self->{"client"}->connected() || $self->{"client"}->busy()) { return; }
+    try { $self->{"client"}->command($self->{"db"}, "end of a cursor", ["killCursors", $self->{"coll"}, "cursors", [MongoDB::long($id)]], 0); } catch ($e) { }
+}
+
+func DESTROY(scalar $self) void { close_it($self); }

@@ -1,0 +1,419 @@
+/*
+ This file is part of mongodb, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+MongoDB::MongoClient - a connection to MongoDB
+
+=head1 SYNOPSIS
+
+    use MongoDB;
+    my $client = MongoDB->connect("mongodb://localhost:27017", { app_name => "example" });
+    say(join(" ", $client->database_names()));
+    my $db = $client->get_database("shop");
+    $client->disconnect();
+
+=head1 DESCRIPTION
+
+Made with C<MongoDB-E<gt>connect>, see L<MongoDB>.
+
+=over 4
+
+=item get_database(NAME), db(NAME)
+
+A L<MongoDB::Database>. Nothing is sent.
+
+=item get_namespace("DATABASE.COLLECTION"), ns(..)
+
+A L<MongoDB::Collection>.
+
+=item list_databases()
+
+A list of hash references with C<name>, C<sizeOnDisk> and so on.
+
+=item database_names()
+
+=item connect(), connected(), disconnect(), reconnect()
+
+=item server()
+
+A hash reference with what the server says about itself: C<setName>, C<maxWireVersion>, C<me> and so on.
+
+=item last_error()
+
+The last error as a hash reference: C<code>, C<name>, C<message>; for writes also C<errors>, a reference to an array of hashes with C<index>, C<code> and C<errmsg>, and
+C<result>, a L<MongoDB::Result> for what was done. undef before the first.
+
+=back
+
+=head1 SEE ALSO
+
+L<MongoDB>
+
+=cut
+
+package MongoDB::MongoClient;
+
+use IO::Socket;
+use IO::Socket::IP;
+use JSON;
+use MongoDB;
+use MongoDB::BSON;
+use MongoDB::Collection;
+use MongoDB::Database;
+use MongoDB::Scram;
+use MongoDB::Types;
+
+private func unescape(str $t) str {
+    if ($t =~ /%(?![0-9A-Fa-f]{2})/) { MongoDB::problem("the URI has a % that is not followed by two digits"); }
+    my str $r = "";
+    my array @p = split("%", $t, -1);
+    $r = core::pack("a*", $p[0]);
+    for (my int $i = 1; $i < scalar(@p); $i++) { $r .= core::pack("H2", substr($p[$i], 0, 2)) . core::pack("a*", substr($p[$i], 2)); }
+    utf8::decode($r);
+    return $r;
+}
+
+private func truth(str $v, str $name) int {
+    if ($v ne "true" && $v ne "false") { MongoDB::problem($name . " must be true or false, not '" . $v . "'"); }
+    return $v eq "true" ? 1 : 0;
+}
+
+private func from_uri(str $uri, scalar $o) array {
+    if ($uri =~ /^mongodb\+srv:/) { MongoDB::problem("mongodb+srv is not supported: name the servers in mongodb://"); }
+    if ($uri !~ m{^mongodb://(?:([^/@]*)@)?([^/@?]+)(?:/([^?]*))?(?:\?(.*))?$}) { MongoDB::problem("the URI must look like mongodb://user:password\@host:port/ (special characters in user and password as %40)"); }
+    my str $login = "" . ($1 // "");
+    my str $hosts = "" . $2;
+    my str $base = "" . ($3 // "");
+    my str $rest = "" . ($4 // "");
+    if ($login ne "") {
+        my int $c = index($login, ":");
+        $o->{"username"} = unescape($c < 0 ? $login : substr($login, 0, $c));
+        if ($c >= 0) { $o->{"password"} = unescape(substr($login, $c + 1)); }
+    }
+    if ($base ne "") { $o->{"db_name"} = unescape($base); }
+    my hash %plain = ("authsource" => "db_name", "authmechanism" => "auth_mechanism", "connecttimeoutms" => "connect_timeout_ms", "sockettimeoutms" => "socket_timeout_ms", "serverselectiontimeoutms" => "server_selection_timeout_ms",
+        "replicaset" => "replica_set_name", "w" => "w", "wtimeoutms" => "wtimeout", "readconcernlevel" => "read_concern_level", "appname" => "app_name");
+    my hash %yes = ("directconnection" => "direct", "journal" => "j", "retrywrites" => "retry_writes", "retryreads" => "retry_reads");
+    my hash %tls = ();
+    foreach my str $x (split("&", $rest)) {
+        if ($x eq "") { next; }
+        my int $e = index($x, "=");
+        my str $name = $e < 0 ? $x : substr($x, 0, $e);
+        my str $v = $e < 0 ? "" : unescape(substr($x, $e + 1));
+        my str $k = lc($name);
+        if (exists($plain{$k})) { $o->{$plain{$k}} = $v; }
+        elsif (exists($yes{$k})) { $o->{$yes{$k}} = truth($v, $name); }
+        elsif ($k eq "tls" || $k eq "ssl") { if (truth($v, $name)) { $o->{"ssl"} = \%tls; } else { delete($o->{"ssl"}); } }
+        elsif ($k eq "tlscafile") { $tls{"SSL_ca_file"} = $v; }
+        elsif ($k eq "tlscertificatekeyfile") { $tls{"SSL_cert_file"} = $v; $tls{"SSL_key_file"} = $v; }
+        elsif ($k eq "tlsallowinvalidcertificates") { if (truth($v, $name)) { $tls{"SSL_verify_mode"} = 0; } }
+        elsif ($k eq "tlsallowinvalidhostnames") { if (truth($v, $name)) { $tls{"SSL_verifycn_scheme"} = "none"; } }
+        else { MongoDB::problem("the URI has an option '" . $name . "' that is not known here"); }
+    }
+    if (scalar(keys(%tls)) && !defined($o->{"ssl"})) { MongoDB::problem("the URI has options for TLS but not tls=true"); }
+    return map { host_port(unescape($_)); } split(",", $hosts, -1);
+}
+
+private func host_port(str $t) scalar {
+    if ($t =~ m{\.sock$|/}) { MongoDB::problem("sockets in files are not supported"); }
+    if ($t !~ /^(?:\[([0-9A-Fa-f:.]+)\]|([^:\[\]\s]+))(?::(\d{1,5}))?$/) { MongoDB::problem("'" . $t . "' is no HOST:PORT"); }
+    my str $h = "" . ($1 // $2);
+    my int $p = int($3 // 27017);
+    if ($p < 1 || $p > 65535) { MongoDB::problem("'" . $t . "' has no possible port"); }
+    return [$h, $p];
+}
+
+private func whole(scalar $o, str $k, int $default, int $min) int {
+    my str $v = "" . ($o->{$k} // $default);
+    if ($v !~ /^-?\d{1,9}$/ || int($v) < $min) { MongoDB::problem($k . " must be a whole number, not '" . $v . "'"); }
+    return int($v);
+}
+
+func new(str $class, scalar $uri, scalar $given) scalar {
+    if (ref($given) ne "HASH") { MongoDB::problem("the options must be a reference to a hash"); }
+    my hash %o = ();
+    my array @hosts = from_uri("" . ($uri // ""), \%o);
+    my hash %known = map { $_ => 1; } ("username", "password", "db_name", "auth_mechanism", "ssl", "connect_timeout_ms", "socket_timeout_ms", "server_selection_timeout_ms", "replica_set_name", "direct", "w", "wtimeout", "j", "read_concern_level", "retry_writes", "retry_reads", "app_name");
+    foreach my str $k (keys(%{$given})) {
+        if (!exists($known{$k})) { MongoDB::problem("connect has no option '" . $k . "'"); }
+        $o{$k} = $given->{$k};
+    }
+    my str $way = "" . ($o{"auth_mechanism"} // "");
+    if ($way ne "" && $way ne "SCRAM-SHA-1" && $way ne "SCRAM-SHA-256") { MongoDB::problem("no login with '" . $way . "'; there are SCRAM-SHA-1 and SCRAM-SHA-256"); }
+    if (defined($o{"password"}) && !defined($o{"username"})) { MongoDB::problem("a password needs a username"); }
+    if (defined($o{"username"}) && !defined($o{"password"})) { MongoDB::problem("the password is missing"); }
+    if ($o{"ssl"} && ref($o{"ssl"}) && ref($o{"ssl"}) ne "HASH") { MongoDB::problem("ssl must be 1 or a reference to a hash"); }
+    if ($o{"direct"} && scalar(@hosts) > 1) { MongoDB::problem("direct is for one server"); }
+    my hash %wc = ();
+    if (defined($o{"w"})) {
+        if ("" . $o{"w"} !~ /^(?:[1-9]\d?|[A-Za-z]\w*)$/) { MongoDB::problem("w must be a number of servers from 1, or \"majority\" or another name"); }
+        $wc{"w"} = "" . $o{"w"} =~ /^\d/ ? int($o{"w"}) : "" . $o{"w"};
+    }
+    if (defined($o{"j"})) { $wc{"j"} = $o{"j"} ? JSON::true() : JSON::false(); }
+    if (defined($o{"wtimeout"})) { $wc{"wtimeout"} = whole(\%o, "wtimeout", 0, 0); }
+    my str $db = "" . ($o{"db_name"} // "");
+    my hash %s = ("hosts" => \@hosts, "o" => \%o, "connect_ms" => whole(\%o, "connect_timeout_ms", 10000, 1), "socket_ms" => whole(\%o, "socket_timeout_ms", 30000, -1), "select_ms" => whole(\%o, "server_selection_timeout_ms", 30000, 1),
+        "set" => $o{"replica_set_name"}, "wc" => \%wc, "auth_db" => $db eq "" ? "admin" : $db, "sock" => undef, "pid" => 0, "hello" => {}, "id" => 0, "used" => 0, "session" => undef, "txn" => 0, "busy" => 0, "error" => undef);
+    return bless(\%s, $class);
+}
+
+func last_error(scalar $self) scalar { return $self->{"error"}; }
+func server(scalar $self) scalar { link($self); return $self->{"hello"}; }
+func busy(scalar $self) int { return $self->{"busy"}; }
+func connected(scalar $self) int { return defined($self->{"sock"}) && $self->{"pid"} == core::getpid() ? 1 : 0; }
+func connect(scalar $self) void { link($self); }
+func reconnect(scalar $self) void { $self->disconnect(); link($self); }
+func disconnect(scalar $self) void {
+    if ($self->connected()) { try { $self->{"sock"}->close(); } catch ($e) { } }
+    $self->{"sock"} = undef;
+}
+
+# ---- one connection ----
+
+private func secure(scalar $sock, str $host, scalar $tls, num $timeout) scalar {
+    my scalar $class = "IO::Socket::SSL";
+    my int $there = 0;
+    try { $class->errstr(); $there = 1; } catch ($e) { $there = 0; }
+    if (!$there) { MongoDB::problem("for ssl the program must say: use IO::Socket::SSL;"); }
+    my hash %o = ("SSL_hostname" => $host, "SSL_verifycn_name" => $host, "SSL_verify_mode" => 1, "Timeout" => $timeout);
+    if (ref($tls) eq "HASH") { foreach my str $k (keys(%{$tls})) { $o{$k} = $tls->{$k}; } }
+    my $s = $class->start_SSL($sock, %o);
+    if (!defined($s)) { MongoDB::problem("no TLS with " . $host . ": " . $class->errstr()); }
+    return $s;
+}
+
+# one message and its answer. LINES: [NAME, BYTES] for a second section. What is thrown here is a broken connection
+private func exchange(scalar $self, scalar $command, scalar $lines) scalar {
+    my $sock = $self->{"sock"};
+    my str $b = core::byte(0) . (ref($command) ne "" ? MongoDB::BSON::encode($command) : $command);
+    if (defined($lines)) { $b .= core::byte(1) . core::pack("V", 4 + length($lines->[0]) + 1 + core::byte_length($lines->[1])) . $lines->[0] . core::byte(0) . $lines->[1]; }
+    $self->{"id"} = ($self->{"id"} + 1) & 1073741823;
+    my int $id = $self->{"id"};
+    if (!defined($sock->send(core::pack("VVVVV", core::byte_length($b) + 20, $id, 0, 2013, 0) . $b))) { lost($self, "the connection broke while sending"); }
+    my str $h = get_bytes($self, $sock, 16);
+    my array @h = core::unpack("VVVV", $h);
+    if ($h[0] < 26 || $h[0] > 67108864 || $h[3] != 2013) { lost($self, "the answer is not that of a MongoDB server"); }
+    my str $r = get_bytes($self, $sock, $h[0] - 16);
+    my array @f = core::unpack("VC", core::byte_substr($r, 0, 5));
+    if ($h[2] != $id || $f[0] & 65534 || $f[1] != 0) { lost($self, "an answer that does not fit"); }
+    $self->{"used"} = core::mono_ms();
+    my $d = undef;
+    try { $d = MongoDB::BSON::decode_at($r, 5, $h[0] - 21 - ($f[0] & 1 ? 4 : 0)); }
+    catch ($e) { lost($self, "the answer is damaged"); }
+    return $d;
+}
+
+private func lost(scalar $self, str $why) void {
+    if (defined($self->{"sock"})) { try { $self->{"sock"}->close(); } catch ($e) { } }
+    $self->{"sock"} = undef;
+    throw "lost: " . $why;
+}
+
+private func get_bytes(scalar $self, scalar $sock, int $n) str {
+    my $r = $sock->read_bytes($n);
+    if (!defined($r)) { lost($self, $sock->timed_out() ? "no answer in time" : "the connection broke"); }
+    if (core::byte_length($r) < $n) { lost($self, $sock->timed_out() ? "no answer in time" : "the server closed the connection"); }
+    return $r;
+}
+
+# connects to one server and says hello
+private func try_host(scalar $self, str $host, int $port) void {
+    my num $t = $self->{"connect_ms"} / 1000;
+    my $s = IO::Socket::IP->new(PeerHost => $host, PeerPort => $port, Timeout => $t);
+    if (!defined($s)) { throw "cannot connect to " . $host . " port " . $port . ": " . IO::Socket::errstr(); }
+    core::setsockopt($s->handle(), 6, 1, 1);
+    my $o = $self->{"o"};
+    if ($o->{"ssl"}) { $s = secure($s, $host, $o->{"ssl"}, $t); }
+    $s->timeout($t);
+    $self->{"sock"} = $s;
+    my hash %me = ("driver" => { name => "strada-mongodb", version => "1.0.0" }, "os" => { type => "Linux" });
+    if (defined($o->{"app_name"})) { $me{"application"} = { name => "" . $o->{"app_name"} }; }
+    my array @c = ("hello", 1, "client", \%me, "\$db", "admin");
+    if (defined($o->{"username"}) && !defined($o->{"auth_mechanism"})) { push(@c, "saslSupportedMechs", $self->{"auth_db"} . "." . $o->{"username"}); }
+    my $h = exchange($self, \@c, undef);
+    if (!$h->{"ok"}) { lost($self, "the server refuses: " . ($h->{"errmsg"} // "")); }
+    $self->{"hello"} = $h;
+    if ($self->{"socket_ms"} > 0) { $s->timeout($self->{"socket_ms"} / 1000); } else { $s->timeout(0); }
+}
+
+private func login(scalar $self) void {
+    my $o = $self->{"o"};
+    if (!defined($o->{"username"})) { return; }
+    my str $way = "" . ($o->{"auth_mechanism"} // "");
+    if ($way eq "") {
+        my $l = $self->{"hello"}->{"saslSupportedMechs"};
+        $way = ref($l) eq "ARRAY" && !scalar(grep { $_ eq "SCRAM-SHA-256"; } @{$l}) ? "SCRAM-SHA-1" : "SCRAM-SHA-256";
+    }
+    my $s = MongoDB::Scram->new($way, "" . $o->{"username"}, "" . $o->{"password"});
+    my str $db = $self->{"auth_db"};
+    my $r = exchange($self, ["saslStart", 1, "mechanism", $way, "payload", MongoDB::binary(core::pack("a*", $s->first())), "options", { skipEmptyExchange => JSON::true() }, "\$db", $db], undef);
+    my int $step = 0;
+    while (1) {
+        if (!$r->{"ok"}) {
+            my str $why = "login as " . $o->{"username"} . ": " . ($r->{"errmsg"} // "refused");
+            $self->disconnect();
+            fail($self, $r, $why);
+        }
+        my str $p = ref($r->{"payload"}) eq "MongoDB::Binary" ? $r->{"payload"}->data() : "";
+        my str $next = "";
+        if ($step == 0) { $next = $s->final($p); }
+        elsif ($step == 1) { $s->check($p); }
+        if ($r->{"done"}) {
+            if ($step < 1) { $self->disconnect(); MongoDB::problem("login: the server ends it too early"); }
+            return;
+        }
+        $step++;
+        if ($step > 2) { $self->disconnect(); MongoDB::problem("login: the server does not end it"); }
+        $r = exchange($self, ["saslContinue", 1, "conversationId", $r->{"conversationId"}, "payload", MongoDB::binary($next), "\$db", $db], undef);
+    }
+}
+
+# makes sure that there is a connection to a server that takes writes
+private func link(scalar $self) void {
+    if (defined($self->{"sock"})) {
+        if ($self->{"pid"} != core::getpid()) { $self->{"sock"} = undef; $self->{"session"} = undef; }
+        elsif (core::mono_ms() - $self->{"used"} > 1000) {
+            # did the server close it in the meantime?
+            my $s = $self->{"sock"};
+            $s->timeout(0.0005);
+            if (defined($s->read_some(1))) { $self->disconnect(); }
+            else { if ($self->{"socket_ms"} > 0) { $s->timeout($self->{"socket_ms"} / 1000); } else { $s->timeout(0); } }
+        }
+    }
+    if (defined($self->{"sock"})) { return; }
+    my int $end = core::mono_ms() + $self->{"select_ms"};
+    my str $why = "";
+    my int $many = scalar(@{$self->{"hosts"}}) > 1 || defined($self->{"set"}) ? 1 : 0;
+    while (1) {
+        my array @todo = @{$self->{"hosts"}};
+        my hash %seen = ();
+        while (scalar(@todo)) {
+            my $h = shift(@todo);
+            if ($seen{$h->[0] . " " . $h->[1]}) { next; }
+            $seen{$h->[0] . " " . $h->[1]} = 1;
+            my int $up = 0;
+            try { try_host($self, $h->[0], $h->[1]); $up = 1; }
+            catch ($e) { $self->{"sock"} = undef; $why = "" . $e; $why =~ s/^lost: /$h->[0] port $h->[1]: /; $why =~ s/^MongoDB: //; }
+            if (!$up) { next; }
+            my $x = $self->{"hello"};
+            my str $set = "" . ($x->{"setName"} // "");
+            if (defined($self->{"set"}) && $set ne $self->{"set"}) { $why = $h->[0] . " port " . $h->[1] . " is not in the replica set " . $self->{"set"}; $self->disconnect(); next; }
+            if ($self->{"o"}->{"direct"} || $x->{"isWritablePrimary"}) {
+                $self->{"pid"} = core::getpid();
+                if ($set ne "" && !$self->{"o"}->{"direct"}) { learn($self, $x, \@todo, 0); }
+                try { login($self); return; }
+                catch ($e) { $self->disconnect(); if (index($e, "lost: ") != 0) { throw $e; } $why = $h->[0] . " port " . $h->[1] . ": " . substr($e, 6); }
+                next;
+            }
+            $why = $set eq "" ? $h->[0] . " port " . $h->[1] . " takes no writes" : "the replica set " . $set . " has no primary";
+            if ($set ne "") { $many = 1; learn($self, $x, \@todo, 1); }
+            $self->disconnect();
+        }
+        if (!$many || core::mono_ms() >= $end) { MongoDB::problem($why); }
+        core::usleep(500000);
+    }
+}
+
+# the members of the replica set that this one knows
+private func learn(scalar $self, scalar $hello, scalar $todo, int $look) void {
+    my hash %have = map { $_->[0] . " " . $_->[1] => 1; } @{$self->{"hosts"}};
+    if (ref($hello->{"hosts"}) ne "ARRAY") { return; }
+    my array @l = @{$hello->{"hosts"}};
+    if ($look && defined($hello->{"primary"})) { unshift(@l, $hello->{"primary"}); }
+    foreach my $n (@l) {
+        my $h = undef;
+        try { $h = host_port("" . $n); } catch ($e) { }
+        if (!defined($h)) { next; }
+        if (!$have{$h->[0] . " " . $h->[1]}) { push(@{$self->{"hosts"}}, $h); $have{$h->[0] . " " . $h->[1]} = 1; }
+        if ($look) { push(@{$todo}, $h); }
+    }
+}
+
+# ---- commands ----
+
+func fail(scalar $self, scalar $r, str $what, scalar $more = undef) void {
+    my str $code = "" . ($r->{"code"} // "");
+    my hash %e = ("code" => int($r->{"code"} // 0), "name" => $r->{"codeName"} // "", "message" => $r->{"errmsg"} // $what);
+    if (defined($more)) { %e = (%e, %{$more}); }
+    $self->{"error"} = \%e;
+    MongoDB::problem($what . ($code ne "" ? " (" . $code . ($e{"name"} ne "" ? " " . $e{"name"} : "") . ")" : ""));
+}
+
+# COMMAND: a reference to an array of pairs. MODE: 0 as it is, 1 a read that may be sent again, 2 a write of single documents that may be, 3 another write
+func command(scalar $self, str $db, str $what, scalar $command, int $mode, scalar $lines = undef) scalar {
+    link($self);
+    my $o = $self->{"o"};
+    my array @c = (@{$command}, "\$db", $db);
+    if (($mode == 2 || $mode == 3) && scalar(keys(%{$self->{"wc"}}))) { push(@c, "writeConcern", $self->{"wc"}); }
+    if ($mode == 1 && defined($o->{"read_concern_level"})) { push(@c, "readConcern", { level => "" . $o->{"read_concern_level"} }); }
+    if ($o->{"direct"} && $mode < 2) { push(@c, "\$readPreference", { mode => "primaryPreferred" }); }
+    my int $again = $mode == 1 && ($o->{"retry_reads"} // 1) ? 1 : 0;
+    my $h = $self->{"hello"};
+    if ($mode == 2 && ($o->{"retry_writes"} // 1) && (defined($h->{"setName"}) || ($h->{"msg"} // "") eq "isdbgrid") && defined($h->{"logicalSessionTimeoutMinutes"})) {
+        # with a number for the write the server can see that it has done it already
+        if (!defined($self->{"session"}) || core::mono_ms() - $self->{"session_at"} > 600000) {
+            my str $u = core::random_bytes(16);
+            $self->{"session"} = MongoDB::binary(core::byte_substr($u, 0, 6) . core::byte(core::get_byte($u, 6) & 15 | 64) . core::byte_substr($u, 7, 1) . core::byte(core::get_byte($u, 8) & 63 | 128) . core::byte_substr($u, 9, 7), 4);
+            $self->{"txn"} = 0;
+        }
+        $self->{"session_at"} = core::mono_ms();
+        $self->{"txn"}++;
+        push(@c, "lsid", { id => $self->{"session"} }, "txnNumber", MongoDB::long($self->{"txn"}));
+        $again = 1;
+    }
+    my str $bytes = MongoDB::BSON::encode(\@c);
+    while (1) {
+        my $r = undef;
+        my str $why = "";
+        $self->{"busy"} = 1;
+        try { $r = exchange($self, $bytes, $lines); } catch ($e) { $why = "" . $e; }
+        $self->{"busy"} = 0;
+        if (!defined($r)) {
+            if (index($why, "lost: ") != 0) { throw $why; }
+            $why = substr($why, 6);
+            if ($again && $why ne "no answer in time") { $again = 0; link($self); next; }
+            fail($self, { errmsg => $why }, $what . ": " . $why . ($mode >= 2 ? "; it is not known if it was done" : ""));
+        }
+        my $wce = $r->{"writeConcernError"};
+        my int $code = $r->{"ok"} ? (ref($wce) eq "HASH" ? int($wce->{"code"} // 0) : 0) : int($r->{"code"} // 0);
+        if ($code == 91 || $code == 189 || $code == 10107 || $code == 11600 || $code == 11602 || $code == 13435 || $code == 13436) {
+            # it is not the primary any more
+            $self->disconnect();
+            if ($again) { $again = 0; link($self); next; }
+        } elsif ($again && ref($r->{"errorLabels"}) eq "ARRAY" && scalar(grep { $_ eq "RetryableWriteError"; } @{$r->{"errorLabels"}})) { $again = 0; next; }
+        if (!$r->{"ok"}) { fail($self, $r, $what . ": " . ($r->{"errmsg"} // "refused")); }
+        if (ref($wce) eq "HASH" && !defined($lines)) { fail($self, $wce, $what . ": it was done here, but: " . ($wce->{"errmsg"} // "")); }
+        return $r;
+    }
+    return undef;
+}
+
+# ---- databases ----
+
+func get_database(scalar $self, str $name) scalar { return MongoDB::Database->new($self, $name); }
+func db(scalar $self, str $name) scalar { return MongoDB::Database->new($self, $name); }
+
+func get_namespace(scalar $self, str $ns) scalar {
+    my int $p = index($ns, ".");
+    if ($p < 1) { MongoDB::problem("'" . $ns . "' does not look like DATABASE.COLLECTION"); }
+    return $self->get_database(substr($ns, 0, $p))->get_collection(substr($ns, $p + 1));
+}
+
+func ns(scalar $self, str $ns) scalar { return $self->get_namespace($ns); }
+func list_databases(scalar $self) array { return @{$self->command("admin", "list of databases", ["listDatabases", 1], 1)->{"databases"}}; }
+func database_names(scalar $self) array { return map { $_->{"name"}; } @{$self->command("admin", "list of databases", ["listDatabases", 1, "nameOnly", JSON::true()], 1)->{"databases"}}; }

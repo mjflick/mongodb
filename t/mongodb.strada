@@ -1,0 +1,193 @@
+/*
+ This file is part of mongodb, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+# Without a server: values, wrong arguments, and a false server in a child process
+use IO::Socket;
+use IO::Socket::IP;
+use JSON;
+use MongoDB;
+use Test;
+
+func un(str $h) str { return core::pack("H*", $h); }
+func hx(str $b) str { my array @x = core::unpack("H*", $b); return $x[0]; }
+
+func values_test() void {
+    # from pymongo
+    my str $h = "e2000000106900fbffffff126c000000000000010000016e009a9999999999b93f02730006000000c3a9e4b8ad000a750008740001076f000123456789abcdef01234567096400ffffffffffffffff056200020000000500ff0562320006000000020200000061620b72006100696d7800136d000f0000000000000000000000000052b01174730001000000ffffffff0d63000200000066000f637300160000000200000066000c0000001061000100000000ff6d69007f6d610004610014000000103000010000000431000500000000000368000c000000030005000000000000";
+    my $d = MongoDB::BSON::decode(un($h));
+    Test::is(hx(MongoDB::BSON::encode($d)), $h, "every type");
+    Test::is(join(" ", map { ref($_) eq "" ? typeof($_) : ref($_); } values(%{$d})), "int int num str undef int MongoDB::OID MongoDB::Time MongoDB::Binary MongoDB::Binary MongoDB::Regex MongoDB::Decimal MongoDB::Timestamp MongoDB::Code MongoDB::Code MongoDB::MinKey MongoDB::MaxKey ARRAY HASH");
+    foreach my $t (["1.10", "1.10"], ["-0", "-0"], ["1E+3", "1E+3"], ["0.000001", "0.000001"], ["1E-7", "1E-7"], ["12345678901234567890123456789012.34", "12345678901234567890123456789012.34"], ["nan", "NaN"], ["-inf", "-Infinity"], ["1e6144", "1.000000000000000000000000000000000E+6144"], [" 1" . "0" x 40, ""], ["100" . "0" x 38, "1.000000000000000000000000000000000E+40"]) {
+        if ($t->[1] eq "") { Test::throws(func () { MongoDB::decimal($t->[0]); }, "no decimal number"); }
+        else { Test::is(MongoDB::decimal($t->[0])->text(), $t->[1], "decimal " . $t->[0]); }
+    }
+    foreach my $t (["12345678901234567890123456789012345", "more than 34"], ["1e7000", "too large"], ["", "no decimal"], [".", "no decimal"], ["1e", "no decimal"]) { Test::throws(func () { MongoDB::decimal($t->[0]); }, $t->[1]); }
+    my $a = MongoDB::oid();
+    my $b = MongoDB::oid();
+    Test::ok($a->hex() lt $b->hex() || substr($a->hex(), 18) eq "ffffff", "ids go up");
+    Test::is(MongoDB::date(-1.5)->ms() . " " . MongoDB::date(1.0004)->ms(), "-1500 1000");
+
+    my $m = func (str $why, scalar $f) { Test::throws($f, $why); };
+    $m->("24 digits", func () { MongoDB::oid("12"); });
+    $m->("needs a number", func () { MongoDB::date("today"); });
+    $m->("bytes, not characters", func () { MongoDB::binary("\x{4E2D}"); });
+    $m->("flags can be", func () { MongoDB::regex("a", "g"); });
+    $m->("whole number", func () { MongoDB::long("1.5"); });
+    $m->("not UTF-8", func () { MongoDB::BSON::encode({ a => core::byte(255) }); });
+    $m->("NUL", func () { MongoDB::BSON::encode({ "a\0b" => 1 }); });
+    $m->("CODE cannot be stored", func () { MongoDB::BSON::encode({ a => func () { return 1; } }); });
+    $m->("reference to a hash", func () { MongoDB::BSON::encode("x"); });
+    my $deep = {};
+    foreach my int $i (1 .. 101) { $deep = { a => $deep }; }
+    $m->("100 levels", func () { MongoDB::BSON::encode($deep); });
+    $deep = [];
+    foreach my int $i (1 .. 101) { $deep = [$deep]; }
+    $m->("100 levels", func () { MongoDB::BSON::encode({ a => $deep }); });
+    foreach my str $bad ("", "00", "0500000001", "0600000000", "ffffffff00", "0c0000001061000100000000ff", "0c0000009961000100000000", "0d000000026100ffffff7f00", "0c00000002610001000000ff00", "0b00000008610002" . "0000", "14000000056100ffffff7f0000000000000000") {
+        $m->("damaged", func () { MongoDB::BSON::decode(un($bad)); });
+    }
+}
+
+func scram() void {
+    # RFC 7677 and RFC 5802
+    foreach my $t (["SCRAM-SHA-256", "pencil", "rOprNGfwEbeRWgbNEkqO", "%hvYDpWUa2RaTCAfuxFIlj)hNlF\$k0", "W22ZaJ0SNY7soEsUEjb6gQ==", "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=", "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="],
+        ["SCRAM-SHA-1", "pencil", "fyko+d2lbbFgONRv9qkxdawL", "3rfcNHYJY1ZVvWVs7j", "QSXCR+Q6sek8bf92", "v0X8v3Bz2T0CJGbJQyF0X+HI4Ts=", "rmF9pqV8S7suAoZWja4dJRkFsKQ="]) {
+        my $s = MongoDB::Scram->new($t->[0], "user", $t->[1]);
+        $s->{"password"} = $t->[1];             # MongoDB hashes it before for SHA-1
+        $s->{"bare"} = "n=user,r=" . $t->[2];
+        Test::is($s->final("r=" . $t->[2] . $t->[3] . ",s=" . $t->[4] . ",i=4096"), "c=biws,r=" . $t->[2] . $t->[3] . ",p=" . $t->[5], $t->[0]);
+        $s->check("v=" . $t->[6]);
+        Test::throws(func () { $s->check("v=AAAA"); }, "may be a false one");
+        Test::throws(func () { $s->final("r=other,s=AAAA,i=4096"); }, "for somebody else");
+        Test::throws(func () { $s->final("r=" . $t->[2] . "x,s=AAAA,i=1"); }, "wants 1 rounds");
+        Test::throws(func () { $s->final("x"); }, "damaged");
+    }
+    Test::is(MongoDB::Scram->new("SCRAM-SHA-256", "a=b,c", "x")->{"bare"} =~ /^n=a=3Db=2Cc,r=/ ? 1 : 0, 1);
+}
+
+func mistakes() void {
+    my $u = func (str $why, str $uri) { Test::throws(func () { MongoDB->connect($uri); }, $why); };
+    $u->("must look like", "localhost");
+    $u->("not supported", "mongodb+srv://a.example");
+    $u->("no HOST:PORT", "mongodb://a:b:c/");
+    $u->("no possible port", "mongodb://a:70000/");
+    $u->("password is missing", "mongodb://me\@h/");
+    $u->("followed by two digits", "mongodb://a%4:x\@h/");
+    $u->("option 'foo'", "mongodb://h/?foo=1");
+    $u->("true or false", "mongodb://h/?tls=yes");
+    $u->("not tls=true", "mongodb://h/?tlsCAFile=x");
+    $u->("no login with 'GSSAPI'", "mongodb://h/?authMechanism=GSSAPI");
+    $u->("w must be", "mongodb://h/?w=0");
+    $u->("for one server", "mongodb://h,i/?directConnection=true");
+    $u->("socket_timeout_ms must", "mongodb://h/?socketTimeoutMS=x");
+    my $c = MongoDB->connect("mongodb://us%40er:p%3a%C3%A4\@[::1]:1,b.example/dir?replicaSet=r&w=majority&journal=true&connectTimeoutMS=500", { server_selection_timeout_ms => 1 });
+    Test::is(join("|", $c->{"o"}->{"username"}, $c->{"o"}->{"password"}, $c->{"auth_db"}, JSON::encode($c->{"hosts"}), JSON::encode($c->{"wc"})), "us\@er|p:\x{E4}|dir|[[\"::1\",1],[\"b.example\",27017]]|{\"w\":\"majority\",\"j\":true}");
+    my $o = func (str $why, scalar $f) { Test::throws($f, $why); };
+    $o->("no option 'user'", func () { MongoDB->connect("mongodb://h", { user => 1 }); });
+    $c = MongoDB->connect("mongodb://127.0.0.1:1");
+    my $k = $c->ns("a.b.c");
+    Test::is($k->full_name() . $k->name(), "a.b.cb.c");
+    $o->("^MongoDB: cannot connect to 127.0.0.1 port 1", func () { $k->find_one(); });
+    $o->("does not look like", func () { $c->ns("a"); });
+    $o->("no name for a database", func () { $c->db("a b"); });
+    $o->("no name for a collection", func () { $c->db("a")->coll("x\$y"); });
+    $o->("needs a filter", func () { $k->delete_many(undef); });
+    $o->("needs a filter", func () { $k->find("x"); });
+    $o->("needs a filter", func () { $k->update_one([1], { "\$set" => { a => 1 } }); });
+    $o->("needs operators", func () { $k->update_one({}, { a => 1 }); });
+    $o->("needs operators", func () { $k->update_one({}, {}); });
+    $o->("needs a document, not operators", func () { $k->replace_one({}, { "\$set" => 1 }); });
+    $o->("no option 'multi'", func () { $k->update_one({}, { "\$set" => { a => 1 } }, { multi => 1 }); });
+    $o->("find has no option 'limt'", func () { $k->find({}, { limt => 1 }); });
+    $o->("limit must be", func () { $k->find({}, { limit => "x" })->next(); });
+    $o->("no 'insert'", func () { $k->bulk_write([insert => [{}]]); });
+    $o->("array of documents", func () { $k->insert_many({}); });
+    $o->("array of stages", func () { $k->aggregate({}); });
+    $o->("before\" or", func () { $k->find_one_and_update({}, { "\$set" => { a => 1 } }, { returnDocument => 1 }); });
+    $o->("needs keys", func () { $k->indexes()->create_one({}); });
+}
+
+# a server that answers each connection with what the name of the collection says
+func serve(scalar $l) void {
+    my int $n = 0;
+    my int $once = 0;
+    while (1) {
+        my $s = $l->accept();
+        if (!defined($s)) { next; }
+        $n++;
+        while (1) {
+            my $h = $s->read_bytes(16);
+            if (!defined($h) || core::byte_length($h) < 16) { last; }
+            my array @h = core::unpack("VVVV", $h);
+            my $b = $s->read_bytes($h[0] - 16);
+            my array @z = core::unpack("V", core::byte_substr($b, 5, 4));
+            my $c = MongoDB::BSON::decode_at($b, 5, $z[0]);
+            my $a = { ok => 1.0, isWritablePrimary => JSON::true(), maxWireVersion => 21 };
+            my str $how = "" . ($c->{"find"} // $c->{"insert"} // "");
+            my $cursor = { ok => 1.0, cursor => { id => 0, ns => "a.b", firstBatch => [{ n => $n }] } };
+            my int $id = $h[1];
+            if ($how eq "once") { if (!$once) { $once = 1; last; } $a = $cursor; }
+            if ($how eq "hang") { core::usleep(700000); last; }
+            if ($how eq "id") { $id = 77; }
+            if ($how eq "http") { $s->send("HTTP/1.1 400 Bad Request\r\n\r\n"); last; }
+            if ($how eq "large") { $s->send(core::pack("VVVV", 2000000000, 1, $id, 2013)); last; }
+            if ($how eq "junk") { $s->send(core::pack("VVVVVC", 26, 1, $id, 2013, 0, 0) . un("0500000001")); next; }
+            if ($how eq "moved") { $a = $once == 1 ? { ok => 0.0, code => 10107, codeName => "NotWritablePrimary", errmsg => "not primary" } : $cursor; $once++; }
+            if ($how eq "wc") { $a = { ok => 1.0, n => 1, writeConcernError => { code => 64, codeName => "WriteConcernTimeout", errmsg => "waiting for replication timed out" } }; }
+            if ($how eq "gone") { last; }
+            if ($how eq "nocursor") { $a = { ok => 1.0 }; }
+            my str $d = MongoDB::BSON::encode($a);
+            $s->send(core::pack("VVVVVC", 21 + core::byte_length($d), 1, $id, 2013, 0, 0) . $d);
+        }
+        $s->close();
+    }
+}
+
+func behaviour() void {
+    my $l = IO::Socket::IP->new(Listen => 5, LocalHost => "127.0.0.1", LocalPort => 0);
+    my int $port = $l->sockport();
+    core::flush(STDOUT);
+    my int $pid = core::fork();
+    if ($pid == 0) { try { serve($l); } catch ($e) { say(STDERR, $e); } core::_exit(0); }
+    $l->close();
+    try {
+        my $c = MongoDB->connect("mongodb://127.0.0.1:" . $port . "/?socketTimeoutMS=300");
+        my $find = func (str $n) { return $c->db("a")->coll($n)->find_one(); };
+        Test::is($find->("once")->{"n"}, 2, "a read is sent again");
+        Test::is($find->("moved")->{"n"}, 3, "and after another server became the primary");
+        Test::throws(func () { $c->db("a")->coll("gone")->insert_one({}); }, "^MongoDB: insert in a.gone: the server closed the connection; it is not known if it was done", "a write is not");
+        Test::throws(func () { $find->("hang"); }, "no answer in time");
+        core::usleep(500000);
+        Test::throws(func () { $find->("id"); }, "does not fit");
+        Test::throws(func () { $find->("http"); }, "not that of a MongoDB server");
+        Test::throws(func () { $find->("large"); }, "not that of a MongoDB server");
+        Test::throws(func () { $find->("junk"); }, "the answer is damaged");
+        Test::throws(func () { $find->("nocursor"); }, "has no cursor");
+        Test::throws(func () { $c->db("a")->coll("wc")->insert_one({ a => 1 }); }, "it was done here, but: waiting for replication timed out \\(64 WriteConcernTimeout\\)");
+        Test::is($c->last_error()->{"result"}->inserted_count(), 1);
+    } catch ($e) { Test::fail("stopped by: " . $e); }
+    core::kill($pid, 9);
+    core::waitpid($pid, 0);
+}
+
+func main() int {
+    values_test();
+    scram();
+    mistakes();
+    behaviour();
+    return Test::done_testing();
+}

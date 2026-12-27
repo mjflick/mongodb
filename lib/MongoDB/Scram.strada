@@ -1,0 +1,126 @@
+/*
+ This file is part of mongodb, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+MongoDB::Scram - login with a password (SCRAM, RFC 5802 and 7677)
+
+=head1 SYNOPSIS
+
+    use MongoDB::Scram;
+    my $s = MongoDB::Scram->new("SCRAM-SHA-256", "user", "secret");
+    say($s->first());
+
+=head1 DESCRIPTION
+
+Used by L<MongoDB::MongoClient>. first() is what the client says first. final(ANSWER) makes its second text from the server's answer. check(ANSWER) throws if the
+server's last answer shows that it does not know the password itself.
+
+=head1 SEE ALSO
+
+L<MongoDB>
+
+=cut
+
+package MongoDB::Scram;
+
+use Digest::MD5;
+use Digest::SHA;
+use MIME::Base64;
+use Unicode::Normalize;
+
+private func broken(str $why) void { throw "MongoDB: login: " . $why; }
+
+func new(str $class, str $way, str $user, str $password) scalar {
+    my int $old = $way eq "SCRAM-SHA-1" ? 1 : 0;
+    my str $u = core::pack("a*", $user);
+    my str $p = core::pack("a*", $password);
+    if ($old) { $p = Digest::MD5::md5_hex($u . ":mongo:" . $p); }
+    elsif ($p =~ /[^\x00-\x7F]/) { $p = prepare($password); }
+    $u =~ s/=/=3D/g;
+    $u =~ s/,/=2C/g;
+    my hash %s = ("old" => $old, "password" => $p, "bare" => "n=" . $u . ",r=" . MIME::Base64::encode_base64(core::random_bytes(24), ""), "proof" => "");
+    return bless(\%s, $class);
+}
+
+# SASLprep (RFC 4013)
+func prepare(str $t) str {
+    if (length($t) == core::byte_length($t)) { utf8::decode($t); }
+    my str $r = "";
+    foreach my str $c (split("", $t)) {
+        my int $n = ord($c);
+        if ($n == 173 || $n == 847 || $n == 6150 || ($n >= 6155 && $n <= 6157) || $n == 8203 || $n == 8204 || $n == 8205 || $n == 8288 || ($n >= 65024 && $n <= 65039) || $n == 65279) { next; }
+        $r .= $n == 160 || $n == 5760 || ($n >= 8192 && $n <= 8202) || $n == 8239 || $n == 8287 || $n == 12288 ? " " : $c;
+    }
+    $r = Unicode::Normalize::NFKC($r);
+    if ($r =~ /[\x00-\x1F\x7F]/) { broken("the password has control characters"); }
+    return core::pack("a*", $r);
+}
+
+private func digest(int $old, str $d) str { return $old ? Digest::SHA::sha1($d) : Digest::SHA::sha256($d); }
+
+private func pad(str $key, int $with) str { return core::pack("C*", (map { $_ ^ $with; } (core::unpack("C*", $key))), (map { $with; } (1 .. 64 - core::byte_length($key)))); }
+
+private func mac(int $old, str $inner, str $outer, str $d) str { return digest($old, $outer . digest($old, $inner . $d)); }
+
+private func keyed(int $old, str $key, str $d) str {
+    if (core::byte_length($key) > 64) { $key = digest($old, $key); }
+    return mac($old, pad($key, 54), pad($key, 92), $d);
+}
+
+private func xor_bytes(str $a, str $b) str {
+    my array @x = core::unpack("C*", $a);
+    my array @y = core::unpack("C*", $b);
+    return core::pack("C*", map { $x[$_] ^ $y[$_]; } (0 .. scalar(@x) - 1));
+}
+
+func stretch(int $old, str $password, str $salt, int $times) str {
+    my str $key = core::byte_length($password) > 64 ? digest($old, $password) : $password;
+    my str $inner = pad($key, 54);
+    my str $outer = pad($key, 92);
+    my str $u = mac($old, $inner, $outer, $salt . core::pack("N", 1));
+    my int $n = $old ? 5 : 8;
+    my array @r = core::unpack("N*", $u);
+    for (my int $i = 1; $i < $times; $i++) {
+        $u = mac($old, $inner, $outer, $u);
+        my array @w = core::unpack("N*", $u);
+        for (my int $k = 0; $k < $n; $k++) { $r[$k] = $r[$k] ^ $w[$k]; }
+    }
+    return core::pack("N*", @r);
+}
+
+func first(scalar $self) str { return "n,," . $self->{"bare"}; }
+
+func final(scalar $self, str $answer) str {
+    if ($answer !~ /^r=([!-+\--~]+),s=([A-Za-z0-9+\/=]+),i=(\d{1,9})(?:,|$)/) { broken("the server's answer is damaged"); }
+    my str $nonce = "" . $1;
+    my str $salt = MIME::Base64::decode_base64("" . $2);
+    my int $times = int($3);
+    my str $mine = substr($self->{"bare"}, index($self->{"bare"}, ",r=") + 3);
+    if (substr($nonce, 0, length($mine)) ne $mine || length($nonce) == length($mine)) { broken("the server's answer is for somebody else"); }
+    if ($times < 4096 || $times > 10000000) { broken("the server wants " . $times . " rounds"); }
+    my int $old = $self->{"old"};
+    my str $salted = stretch($old, $self->{"password"}, $salt, $times);
+    my str $client = keyed($old, $salted, "Client Key");
+    my str $all = $self->{"bare"} . "," . $answer . ",c=biws,r=" . $nonce;
+    $self->{"proof"} = MIME::Base64::encode_base64(keyed($old, keyed($old, $salted, "Server Key"), $all), "");
+    return "c=biws,r=" . $nonce . ",p=" . MIME::Base64::encode_base64(xor_bytes($client, keyed($old, digest($old, $client), $all)), "");
+}
+
+func check(scalar $self, str $answer) void {
+    if ($self->{"proof"} eq "" || $answer !~ /^v=([A-Za-z0-9+\/=]+)/ || "" . $1 ne $self->{"proof"}) { broken("the server does not know the password, it may be a false one"); }
+}

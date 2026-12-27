@@ -1,0 +1,449 @@
+/*
+ This file is part of mongodb, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+MongoDB::Collection - a collection of MongoDB
+
+=head1 SYNOPSIS
+
+    use MongoDB;
+    my $c = MongoDB->connect("mongodb://localhost:27017")->ns("shop.stock");
+
+    $c->indexes()->create_one({ sku => 1 }, { unique => 1 });
+    $c->update_one({ sku => "a1" }, { '$inc' => { count => 5 } }, { upsert => 1 });
+    my $new = $c->find_one_and_update({ sku => "a1", count => { '$gte' => 2 } }, { '$inc' => { count => -2 } }, { returnDocument => "after" });
+    say($new->{"count"});
+
+    my $r = $c->bulk_write([
+        insert_one => [{ sku => "b2", count => 1 }],
+        update_many => [{ count => { '$lt' => 10 } }, { '$set' => { low => 1 } }],
+        delete_one => [{ sku => "a1" }],
+    ]);
+    say($r->inserted_count() . " " . $r->modified_count() . " " . $r->deleted_count());
+    $c->drop();
+
+=head1 DESCRIPTION
+
+Made with C<$db-E<gt>get_collection(NAME)> or C<$client-E<gt>ns("db.name")>. FILTER is a hash reference; C<{}> is every document. OPTIONS is a hash
+reference with the names of MongoDB's commands, and an option that is not known is thrown.
+
+=head2 Reading
+
+=over 4
+
+=item find(FILTER, OPTIONS)
+
+A L<MongoDB::Cursor>. Options: projection, sort, limit, skip, batchSize, hint, maxTimeMS, collation, comment, min, max, let, returnKey, showRecordId, allowDiskUse, noCursorTimeout.
+
+=item find_one(FILTER, PROJECTION, OPTIONS)
+
+The first document or undef.
+
+=item find_id(ID, PROJECTION)
+
+=item aggregate(PIPELINE, OPTIONS)
+
+A L<MongoDB::Cursor>. PIPELINE is a reference to an array of stages. Options: batchSize, allowDiskUse, maxTimeMS, hint, collation, comment, let, bypassDocumentValidation.
+
+=item distinct(FIELD, FILTER, OPTIONS)
+
+A L<MongoDB::Cursor> of values.
+
+=item count_documents(FILTER, OPTIONS)
+
+Options: skip, limit, hint, maxTimeMS, collation.
+
+=item estimated_document_count()
+
+From the server's records, fast.
+
+=back
+
+=head2 Writing
+
+All give a L<MongoDB::Result>.
+
+=over 4
+
+=item insert_one(DOCUMENT)
+
+Without C<_id> it gets a MongoDB::OID; your hash is not changed.
+
+=item insert_many([DOCUMENTS], { ordered =E<gt> 1 })
+
+As many as you like; they are sent in pieces. With C<ordered =E<gt> 0> an error does not stop the others.
+
+=item update_one(FILTER, UPDATE, OPTIONS), update_many(..), replace_one(FILTER, DOCUMENT, OPTIONS)
+
+UPDATE has operators such as C<$set>, or is a pipeline (a reference to an array). Options: upsert, arrayFilters, collation, hint.
+
+=item delete_one(FILTER, OPTIONS), delete_many(..)
+
+Options: collation, hint.
+
+=item bulk_write([ NAME =E<gt> [ARGUMENTS], ... ], { ordered =E<gt> 1 })
+
+NAME is one of the methods above.
+
+=item find_one_and_update(FILTER, UPDATE, OPTIONS), find_one_and_replace(..), find_one_and_delete(FILTER, OPTIONS)
+
+Give the document as it was before, or undef; with C<returnDocument =E<gt> "after"> as it is then. Other options: sort, projection, upsert, arrayFilters, maxTimeMS, collation, hint.
+
+=back
+
+=head2 The rest
+
+=over 4
+
+=item indexes()
+
+An object with C<create_one(KEYS, OPTIONS)>, which gives the name, C<create_many({ keys =E<gt> .., options =E<gt> .. }, ..)>, C<list()>, a cursor,
+C<drop_one(NAME)> and C<drop_all()>. Options are those of MongoDB: unique, name, sparse, expireAfterSeconds, partialFilterExpression and so on.
+
+=item rename(NAME)
+
+Gives the new collection.
+
+=item drop(), name(), full_name(), database(), client()
+
+=back
+
+=head1 SEE ALSO
+
+L<MongoDB>
+
+=cut
+
+package MongoDB::Result;
+
+func acknowledged(scalar $self) int { return 1; }
+func inserted_id(scalar $self) scalar { my $h = $self->{"ids"}; foreach my $k (keys(%{$h})) { return $h->{$k}; } return undef; }
+func inserted_ids(scalar $self) scalar { return $self->{"ids"}; }
+func inserted_count(scalar $self) int { return $self->{"inserted"}; }
+func matched_count(scalar $self) int { return $self->{"matched"}; }
+func modified_count(scalar $self) int { return $self->{"modified"}; }
+func deleted_count(scalar $self) int { return $self->{"deleted"}; }
+func upserted_count(scalar $self) int { return scalar(@{$self->{"upserted"}}); }
+func upserted_id(scalar $self) scalar { return scalar(@{$self->{"upserted"}}) ? $self->{"upserted"}->[0]->{"_id"} : undef; }
+func upserted(scalar $self) scalar { return $self->{"upserted"}; }
+
+package MongoDB::Indexes;
+
+use JSON;
+
+func create_one(scalar $self, scalar $keys, scalar $options = undef) str {
+    my array @n = $self->create_many({ keys => $keys, options => $options });
+    return $n[0];
+}
+
+func create_many(scalar $self, array @l) array {
+    my array @x = ();
+    foreach my $i (@l) {
+        my $k = $i->{"keys"};
+        if (ref($k) eq "ARRAY" && scalar(@{$k}) % 2 == 0) { my hash %h = @{$k}; $k = \%h; }
+        if (ref($k) ne "HASH" || !scalar(keys(%{$k}))) { MongoDB::problem("an index needs keys, such as { name => 1 }"); }
+        my hash %d = (key => $k);
+        foreach my str $o (keys(%{$i->{"options"} // {}})) {
+            my $v = $i->{"options"}->{$o};
+            $d{$o} = $o eq "unique" || $o eq "sparse" || $o eq "hidden" ? ($v ? JSON::true() : JSON::false()) : $v;
+        }
+        if (!defined($d{"name"})) { $d{"name"} = join("_", map { $_ . "_" . $k->{$_}; } keys(%{$k})); }
+        push(@x, \%d);
+    }
+    if (!scalar(@x)) { MongoDB::problem("no index given"); }
+    my $c = $self->{"c"};
+    $c->{"client"}->command($c->{"db"}, "index of " . $c->full_name(), ["createIndexes", $c->{"name"}, "indexes", \@x], 3);
+    return map { $_->{"name"}; } @x;
+}
+
+func list(scalar $self) scalar {
+    my $c = $self->{"c"};
+    return MongoDB::Cursor->from_command($c->{"client"}, $c->{"db"}, "indexes of " . $c->full_name(), ["listIndexes", $c->{"name"}, "cursor", {}]);
+}
+
+func drop_one(scalar $self, str $name) void {
+    if ($name eq "*" || $name eq "") { MongoDB::problem("drop_one needs the name of an index"); }
+    my $c = $self->{"c"};
+    $c->{"client"}->command($c->{"db"}, "drop of an index of " . $c->full_name(), ["dropIndexes", $c->{"name"}, "index", $name], 3);
+}
+
+func drop_all(scalar $self) void {
+    my $c = $self->{"c"};
+    $c->{"client"}->command($c->{"db"}, "drop of the indexes of " . $c->full_name(), ["dropIndexes", $c->{"name"}, "index", "*"], 3);
+}
+
+package MongoDB::Collection;
+
+use JSON;
+use MongoDB;
+use MongoDB::BSON;
+use MongoDB::Cursor;
+use MongoDB::Database;
+
+func new(str $class, scalar $client, str $db, str $name) scalar {
+    if ($name eq "" || $name =~ /[\$\x00]|^\.|\.$|\.\./ || core::byte_length($name) > 255) { MongoDB::problem("'" . $name . "' is no name for a collection"); }
+    my hash %s = ("client" => $client, "db" => $db, "name" => $name);
+    return bless(\%s, $class);
+}
+
+func name(scalar $self) str { return $self->{"name"}; }
+func full_name(scalar $self) str { return $self->{"db"} . "." . $self->{"name"}; }
+func client(scalar $self) scalar { return $self->{"client"}; }
+func database(scalar $self) scalar { return $self->{"client"}->get_database($self->{"db"}); }
+func indexes(scalar $self) scalar { my hash %h = ("c" => $self); return bless(\%h, "MongoDB::Indexes"); }
+
+# the options as pairs for a command, those that are yes or no as booleans
+private func options(str $what, scalar $o, array @known) array {
+    if (!defined($o)) { return (); }
+    if (ref($o) ne "HASH") { MongoDB::problem($what . ": the options must be a reference to a hash"); }
+    my hash %k = map { $_ => 1; } @known;
+    my hash %yes = map { $_ => 1; } ("upsert", "allowDiskUse", "noCursorTimeout", "returnKey", "showRecordId", "bypassDocumentValidation");
+    my array @r = ();
+    foreach my str $n (keys(%{$o})) {
+        if (!exists($k{$n})) { MongoDB::problem($what . " has no option '" . $n . "'"); }
+        if (!defined($o->{$n})) { next; }
+        push(@r, $n, $yes{$n} ? ($o->{$n} ? JSON::true() : JSON::false()) : $o->{$n});
+    }
+    return @r;
+}
+
+private func filter_of(scalar $f, str $what) scalar {
+    if (ref($f) ne "HASH") { MongoDB::problem($what . " needs a filter, a reference to a hash; {} is every document"); }
+    return $f;
+}
+
+# ---- reading ----
+
+func find(scalar $self, scalar $filter = undef, scalar $options = undef) scalar {
+    my array @o = options("find", $options, "projection", "sort", "limit", "skip", "batchSize", "hint", "maxTimeMS", "collation", "comment", "min", "max", "let", "returnKey", "showRecordId", "allowDiskUse", "noCursorTimeout");
+    my hash %h = ("filter" => filter_of($filter // {}, "find"), @o);
+    return MongoDB::Cursor->from_find($self->{"client"}, $self->{"db"}, $self->{"name"}, \%h);
+}
+
+func find_one(scalar $self, scalar $filter = undef, scalar $projection = undef, scalar $options = undef) scalar {
+    my $c = $self->find($filter, $options)->limit(-1);
+    if (defined($projection)) { $c->fields($projection); }
+    return $c->next();
+}
+
+func find_id(scalar $self, scalar $id, scalar $projection = undef) scalar { return $self->find_one({ _id => $id }, $projection); }
+
+# TARGET: the name of a collection or 1
+func run_pipeline(scalar $client, str $db, scalar $target, scalar $pipeline, scalar $options) scalar {
+    if (ref($pipeline) ne "ARRAY") { MongoDB::problem("aggregate needs a reference to an array of stages"); }
+    my array @o = options("aggregate", $options, "batchSize", "allowDiskUse", "maxTimeMS", "hint", "collation", "comment", "let", "bypassDocumentValidation");
+    my hash %o = @o;
+    my hash %cursor = ();
+    if (defined($o{"batchSize"})) { $cursor{"batchSize"} = $o{"batchSize"}; }
+    delete($o{"batchSize"});
+    my int $n = scalar(@{$pipeline});
+    my $last = $n ? $pipeline->[$n - 1] : {};
+    my int $writes = ref($last) eq "HASH" && (exists($last->{"\$out"}) || exists($last->{"\$merge"})) ? 1 : 0;
+    return MongoDB::Cursor->from_command($client, $db, "aggregate in " . $db . "." . $target, ["aggregate", $target, "pipeline", $pipeline, "cursor", \%cursor, %o], $writes ? 3 : 1, int($cursor{"batchSize"} // 0));
+}
+
+func aggregate(scalar $self, scalar $pipeline, scalar $options = undef) scalar { return run_pipeline($self->{"client"}, $self->{"db"}, $self->{"name"}, $pipeline, $options // {}); }
+
+func distinct(scalar $self, str $field, scalar $filter = undef, scalar $options = undef) scalar {
+    my array @c = ("distinct", $self->{"name"}, "key", $field, "query", filter_of($filter // {}, "distinct"), options("distinct", $options, "maxTimeMS", "collation", "comment", "hint"));
+    return MongoDB::Cursor->from_list($self->{"client"}->command($self->{"db"}, "distinct in " . $self->full_name(), \@c, 1)->{"values"});
+}
+
+func count_documents(scalar $self, scalar $filter, scalar $options = undef) int {
+    my array @o = options("count_documents", $options, "skip", "limit", "hint", "maxTimeMS", "collation");
+    my hash %o = @o;
+    my array @p = ({ "\$match" => filter_of($filter, "count_documents") });
+    if ($o{"skip"}) { push(@p, { "\$skip" => $o{"skip"} }); }
+    if ($o{"limit"}) { push(@p, { "\$limit" => $o{"limit"} }); }
+    push(@p, { "\$group" => { _id => 1, n => { "\$sum" => 1 } } });
+    delete($o{"skip"});
+    delete($o{"limit"});
+    my $r = $self->aggregate(\@p, \%o)->next();
+    return defined($r) ? int($r->{"n"}) : 0;
+}
+
+func estimated_document_count(scalar $self) int { return int($self->{"client"}->command($self->{"db"}, "count in " . $self->full_name(), ["count", $self->{"name"}], 1)->{"n"}); }
+
+# ---- writing ----
+
+private func result() scalar {
+    my hash %r = ("ids" => {}, "inserted" => 0, "matched" => 0, "modified" => 0, "deleted" => 0, "upserted" => []);
+    return bless(\%r, "MongoDB::Result");
+}
+
+# one operation as [command, bytes, may be sent again, _id]
+private func operation(str $name, scalar $a) scalar {
+    if (ref($a) ne "ARRAY") { MongoDB::problem($name . " needs a reference to an array of its arguments"); }
+    my int $n = scalar(@{$a});
+    if ($name eq "insert_one") {
+        if ($n != 1) { MongoDB::problem("insert_one needs one document"); }
+        my $d = $a->[0];
+        my $id = undef;
+        my str $b = "";
+        if (ref($d) eq "HASH" && exists($d->{"_id"})) { $id = $d->{"_id"}; }
+        elsif (ref($d) eq "ARRAY") { for (my int $i = 0; $i + 1 < scalar(@{$d}); $i += 2) { if ($d->[$i] eq "_id") { $id = $d->[$i + 1]; } } }
+        elsif (ref($d) ne "HASH") { MongoDB::problem("insert needs a document, a reference to a hash"); }
+        if (!defined($id)) {
+            $id = MongoDB::oid();
+            $b = MongoDB::BSON::encode(["_id", $id, (ref($d) eq "HASH" ? %{$d} : @{$d})]);
+        } else { $b = MongoDB::BSON::encode($d); }
+        return ["insert", $b, 1, $id];
+    }
+    my int $change = $name eq "update_one" || $name eq "update_many" || $name eq "replace_one" ? 1 : 0;
+    if (!$change && $name ne "delete_one" && $name ne "delete_many") { MongoDB::problem("bulk_write has no '" . $name . "'"); }
+    if ($n < 1 + $change || $n > 2 + $change) { MongoDB::problem($name . " needs a filter" . ($change ? " and the change" : "")); }
+    my $f = filter_of($a->[0], $name);
+    my int $many = $name eq "update_many" || $name eq "delete_many" ? 1 : 0;
+    if (!$change) { return ["delete", MongoDB::BSON::encode(["q", $f, "limit", $many ? 0 : 1, options($name, $a->[1], "collation", "hint")]), !$many, undef]; }
+    check_change($name, $a->[1]);
+    return ["update", MongoDB::BSON::encode(["q", $f, "u", $a->[1], "multi", $many ? JSON::true() : JSON::false(), options($name, $a->[2], "upsert", "arrayFilters", "collation", "hint")]), !$many, undef];
+}
+
+private func check_change(str $name, scalar $u) void {
+    my int $replace = $name eq "replace_one" || $name eq "find_one_and_replace" ? 1 : 0;
+    if (ref($u) eq "ARRAY" && !$replace && scalar(@{$u})) { return; }
+    if (ref($u) ne "HASH") { MongoDB::problem($name . " needs " . ($replace ? "a document" : "a change, such as { '\$set' => { a => 1 } }")); }
+    my array @k = keys(%{$u});
+    if ($replace) { if (scalar(@k) && substr($k[0], 0, 1) eq "\$") { MongoDB::problem($name . " needs a document, not operators such as " . $k[0]); } }
+    elsif (!scalar(@k) || substr($k[0], 0, 1) ne "\$") { MongoDB::problem($name . " needs operators such as \$set; to replace the document there is " . (index($name, "find") == 0 ? "find_one_and_replace" : "replace_one")); }
+}
+
+# OPS: what operation() gives. They go out in pieces of one kind that the server takes
+private func write(scalar $self, scalar $ops, int $ordered) scalar {
+    my $client = $self->{"client"};
+    my $r = result();
+    my array @errors = ();
+    my int $n = scalar(@{$ops});
+    my int $max = int($client->server()->{"maxWriteBatchSize"} // 100000);
+    my int $large = int($client->server()->{"maxBsonObjectSize"} // 16777216);
+    my hash %list = ("insert" => "documents", "update" => "updates", "delete" => "deletes");
+    my int $at = 0;
+    while ($at < $n) {
+        my str $kind = $ops->[$at]->[0];
+        my int $safe = 1;
+        my int $size = 0;
+        my int $end = $at;
+        my array @b = ();
+        while ($end < $n && $ops->[$end]->[0] eq $kind && $end - $at < $max) {
+            my int $l = core::byte_length($ops->[$end]->[1]);
+            if ($l > $large + 16384) { MongoDB::problem("document " . ($end + 1) . " has " . $l . " bytes; the server takes " . $large); }
+            if ($size && $size + $l > 40000000) { last; }
+            $size += $l;
+            push(@b, $ops->[$end]->[1]);
+            if (!$ops->[$end]->[2]) { $safe = 0; }
+            $end++;
+        }
+        my $a = $client->command($self->{"db"}, $kind . " in " . $self->full_name(), [$kind, $self->{"name"}, "ordered", $ordered ? JSON::true() : JSON::false()], $safe ? 2 : 3, [$list{$kind}, join("", @b)]);
+        my hash %bad = ();
+        foreach my $e (@{$a->{"writeErrors"} // []}) { $bad{$e->{"index"}} = 1; push(@errors, { index => $at + $e->{"index"}, code => $e->{"code"}, errmsg => $e->{"errmsg"} // "" }); }
+        my int $did = int($a->{"n"} // 0);
+        if ($kind eq "insert") {
+            $r->{"inserted"} += $did;
+            for (my int $i = $at; $i < $end; $i++) {
+                if ($bad{$i - $at}) { if ($ordered) { last; } next; }
+                $r->{"ids"}->{$i} = $ops->[$i]->[3];
+            }
+        } elsif ($kind eq "delete") { $r->{"deleted"} += $did; }
+        else {
+            my $u = $a->{"upserted"} // [];
+            $r->{"matched"} += $did - scalar(@{$u});
+            $r->{"modified"} += int($a->{"nModified"} // 0);
+            foreach my $x (@{$u}) { push(@{$r->{"upserted"}}, { index => $at + $x->{"index"}, _id => $x->{"_id"} }); }
+        }
+        my $wce = $a->{"writeConcernError"};
+        if (ref($wce) eq "HASH" && !scalar(@errors)) { $client->fail($wce, $kind . " in " . $self->full_name() . ": it was done here, but: " . ($wce->{"errmsg"} // ""), { result => $r, errors => [] }); }
+        $at = $end;
+        if (scalar(@errors) && $ordered) { last; }
+    }
+    if (scalar(@errors)) {
+        my $e = $errors[0];
+        $client->fail({ code => $e->{"code"}, errmsg => $e->{"errmsg"}, codeName => int($e->{"code"} // 0) == 11000 ? "DuplicateKey" : "" }, "write to " . $self->full_name() . ($n > 1 ? ", number " . ($e->{"index"} + 1) . " of " . $n : "") . ": " . $e->{"errmsg"} . (scalar(@errors) > 1 ? " (and " . (scalar(@errors) - 1) . " more errors)" : ""), { result => $r, errors => \@errors });
+    }
+    return $r;
+}
+
+private func ordered_of(str $what, scalar $o) int {
+    foreach my str $k (keys(%{$o // {}})) { if ($k ne "ordered") { MongoDB::problem($what . " has no option '" . $k . "'"); } }
+    return ($o // {})->{"ordered"} // 1 ? 1 : 0;
+}
+
+func insert_one(scalar $self, scalar $doc) scalar { return write($self, [operation("insert_one", [$doc])], 1); }
+
+func insert_many(scalar $self, scalar $docs, scalar $options = undef) scalar {
+    if (ref($docs) ne "ARRAY") { MongoDB::problem("insert_many needs a reference to an array of documents"); }
+    my array @o = map { operation("insert_one", [$_]); } @{$docs};
+    return write($self, \@o, ordered_of("insert_many", $options));
+}
+
+func update_one(scalar $self, scalar $filter, scalar $update, scalar $options = undef) scalar { return write($self, [operation("update_one", [$filter, $update, $options])], 1); }
+func update_many(scalar $self, scalar $filter, scalar $update, scalar $options = undef) scalar { return write($self, [operation("update_many", [$filter, $update, $options])], 1); }
+func replace_one(scalar $self, scalar $filter, scalar $doc, scalar $options = undef) scalar { return write($self, [operation("replace_one", [$filter, $doc, $options])], 1); }
+func delete_one(scalar $self, scalar $filter, scalar $options = undef) scalar { return write($self, [operation("delete_one", [$filter, $options])], 1); }
+func delete_many(scalar $self, scalar $filter, scalar $options = undef) scalar { return write($self, [operation("delete_many", [$filter, $options])], 1); }
+
+func bulk_write(scalar $self, scalar $list, scalar $options = undef) scalar {
+    if (ref($list) ne "ARRAY" || scalar(@{$list}) % 2) { MongoDB::problem("bulk_write needs a reference to an array of NAME => [ARGUMENTS]"); }
+    my array @o = ();
+    for (my int $i = 0; $i < scalar(@{$list}); $i += 2) {
+        my str $name = "" . ($list->[$i] // "");
+        my $a = $list->[$i + 1];
+        if ($name eq "insert_many") { foreach my $d (@{$a}) { push(@o, operation("insert_one", [$d])); } }
+        else { push(@o, operation($name, $a)); }
+    }
+    return write($self, \@o, ordered_of("bulk_write", $options));
+}
+
+private func find_and(scalar $self, str $name, scalar $filter, scalar $change, scalar $options) scalar {
+    my hash %o = ref($options) eq "HASH" ? %{$options} : ();
+    if (defined($options) && ref($options) ne "HASH") { MongoDB::problem($name . ": the options must be a reference to a hash"); }
+    my int $remove = $name eq "find_one_and_delete" ? 1 : 0;
+    my array @c = ("findAndModify", $self->{"name"}, "query", filter_of($filter, $name));
+    if ($remove) { push(@c, "remove", JSON::true()); }
+    else {
+        check_change($name, $change);
+        push(@c, "update", $change);
+        my str $when = "" . ($o{"returnDocument"} // "before");
+        if ($when ne "before" && $when ne "after") { MongoDB::problem($name . ": returnDocument must be \"before\" or \"after\""); }
+        if ($when eq "after") { push(@c, "new", JSON::true()); }
+        delete($o{"returnDocument"});
+    }
+    if (defined($o{"projection"})) { push(@c, "fields", $o{"projection"}); }
+    delete($o{"projection"});
+    my array @known = ("sort", "maxTimeMS", "collation", "hint", "comment");
+    if (!$remove) { push(@known, "upsert", "arrayFilters"); }
+    push(@c, options($name, \%o, @known));
+    my $r = $self->{"client"}->command($self->{"db"}, $name . " in " . $self->full_name(), \@c, 2);
+    return $r->{"value"};
+}
+
+func find_one_and_update(scalar $self, scalar $filter, scalar $update, scalar $options = undef) scalar { return find_and($self, "find_one_and_update", $filter, $update, $options); }
+func find_one_and_replace(scalar $self, scalar $filter, scalar $doc, scalar $options = undef) scalar { return find_and($self, "find_one_and_replace", $filter, $doc, $options); }
+func find_one_and_delete(scalar $self, scalar $filter, scalar $options = undef) scalar { return find_and($self, "find_one_and_delete", $filter, undef, $options); }
+
+# ---- the rest ----
+
+func drop(scalar $self) void {
+    try { $self->{"client"}->command($self->{"db"}, "drop of " . $self->full_name(), ["drop", $self->{"name"}], 3); }
+    catch ($e) { my $l = $self->{"client"}->last_error(); if (!defined($l) || $l->{"code"} != 26) { throw $e; } }
+}
+
+func rename(scalar $self, str $new) scalar {
+    my $c = $self->database()->get_collection($new);
+    $self->{"client"}->command("admin", "rename of " . $self->full_name(), ["renameCollection", $self->full_name(), "to", $c->full_name()], 3);
+    return $c;
+}

@@ -1,0 +1,201 @@
+/*
+ This file is part of mongodb, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+MongoDB - work with a MongoDB server
+
+=head1 SYNOPSIS
+
+    use MongoDB;
+
+    my $client = MongoDB->connect("mongodb://localhost:27017");
+    my $books = $client->ns("shop.books");
+
+    my $id = $books->insert_one({ title => "Dune", year => 1965, tags => ["desert"] })->inserted_id();
+    $books->insert_many([{ title => "Emma", year => 1815 }, { title => "Ulysses", year => 1922 }]);
+
+    say($books->find_one({ _id => $id })->{"title"});
+
+    my $c = $books->find({ year => { '$gt' => 1900 } })->sort({ year => 1 });
+    while (defined(my $d = $c->next())) { say($d->{"year"} . " " . $d->{"title"}); }
+
+    $books->update_one({ _id => $id }, { '$set' => { price => MongoDB::decimal("9.90") }, '$push' => { tags => "sand" } });
+    foreach my $g ($books->aggregate([{ '$group' => { _id => undef, first => { '$min' => '$year' } } }])->all()) { say($g->{"first"}); }
+    $books->delete_many({ year => { '$lt' => 1900 } });
+    say($books->count_documents({}));
+    $books->drop();
+
+=head1 DESCRIPTION
+
+The API is that of Perl's MongoDB 2, for its most used part; L</DIFFERENCES FROM PERL> says what is missing. Documents are hash references, and
+the order of the fields is kept. Names of operators begin with C<$>: write them in single quotes.
+
+=head2 MongoDB->connect(URI, OPTIONS)
+
+Gives a L<MongoDB::MongoClient>. URI is C<mongodb://user:password@host:port,host2:port/database?option=value>; special characters in user and password are
+written as C<%40> and so on. OPTIONS is a hash reference. The names in brackets are those for the URI:
+
+    username, password
+    db_name                       where the user is defined [authSource], "admin"
+    auth_mechanism                "SCRAM-SHA-1" or "SCRAM-SHA-256" [authMechanism]; the server is asked
+    ssl                           1, or a hash reference with options of IO::Socket::SSL such as SSL_ca_file
+                                  [tls, ssl, tlsCAFile, tlsCertificateKeyFile, tlsAllowInvalidCertificates,
+                                  tlsAllowInvalidHostnames]
+    connect_timeout_ms            10000 [connectTimeoutMS]
+    socket_timeout_ms             30000 [socketTimeoutMS]: how long an answer may take; -1 for no limit
+    server_selection_timeout_ms   30000 [serverSelectionTimeoutMS]: how long to look for a primary of a replica set
+    replica_set_name              [replicaSet]
+    direct                        1: this server, also when it is a secondary [directConnection]
+    w, wtimeout, j                write concern [w, wtimeoutMS, journal]
+    read_concern_level            [readConcernLevel]
+    retry_writes, retry_reads     1 [retryWrites, retryReads]
+    app_name                      shown in the server's log [appName]
+
+For TLS the program must say C<use IO::Socket::SSL;>. Unknown options are thrown.
+
+The connection is made when it is needed, or with C<$client-E<gt>connect()>. If it breaks, the next operation makes a new one. With a replica set,
+the primary is looked for, also among members that the URI does not name; reads and writes of single documents and insert_many are sent again once if the primary is lost on the way,
+which the server makes safe. With a single server only reads are.
+
+=head2 Values
+
+    undef, texts, ints, nums, arrays, hashes       as they are; an int has 32 or 64 bits as needed
+    JSON::true(), JSON::false()                    booleans
+    qr/x/i                                         regular expressions; they come back as MongoDB::Regex
+
+    MongoDB::oid()                 a new object id; oid("5f...") from 24 digits
+    MongoDB::date(SECONDS)         a date, in seconds since 1970 and parts of them; without SECONDS: now
+    MongoDB::binary(BYTES, SUBTYPE)
+    MongoDB::decimal("1.10")       an exact decimal number
+    MongoDB::regex(PATTERN, FLAGS)
+    MongoDB::long(N)              an int that is stored with 64 bits even if it is small
+    MongoDB::timestamp(T, I), MongoDB::code(TEXT, SCOPE), MongoDB::min_key(), MongoDB::max_key()
+
+They are described in L<MongoDB::Types>. A number that was read as a text is a text for MongoDB: use C<int(..)> or C<num(..)>. Never put a hash
+or array that a user sent, for example as JSON, into a query as a value where you expect a text: it could hold operators. C<"" . $x> makes a text of it.
+
+=head2 Errors
+
+They are thrown as text:
+
+    MongoDB: insert into shop.books: E11000 duplicate key error collection: ... (11000 DuplicateKey)
+
+C<$client-E<gt>last_error()> has the parts.
+
+=head1 DIFFERENCES FROM PERL
+
+=over 4
+
+=item * No sessions and transactions, change streams, GridFS, client-side encryption, compression.
+
+=item * It reads from the primary only; there are no read preferences.
+
+=item * No C<mongodb+srv://>, and no logins but SCRAM.
+
+=item * Errors are texts and last_error(), not objects.
+
+=item * Write and read concern belong to the client, not to a database or collection.
+
+=item * One connection for each client: do not use it in several threads. After fork(), the child makes its own.
+
+=item * Types are made with functions, C<MongoDB::oid()> for C<BSON::OID-E<gt>new>, and are named MongoDB::OID and so on.
+
+=back
+
+=head1 SEE ALSO
+
+L<MongoDB::MongoClient>, L<MongoDB::Database>, L<MongoDB::Collection>, L<MongoDB::Cursor>, L<MongoDB::BSON>, L<https://www.mongodb.com/docs/manual/>
+
+=cut
+
+package MongoDB;
+
+version "1.0.0";
+
+use MongoDB::Types;
+use MongoDB::BSON;
+use MongoDB::MongoClient;
+use MongoDB::Database;
+use MongoDB::Collection;
+use MongoDB::Cursor;
+
+our str $id_seed = "";
+our int $id_pid = 0;
+our int $id_count = 0;
+
+func problem(str $why) void { throw "MongoDB: " . $why; }
+
+func connect(str $class, scalar $uri = "mongodb://localhost:27017", scalar $options = undef) scalar { return MongoDB::MongoClient->new($uri, $options // {}); }
+
+func oid(scalar $hex = undef) scalar {
+    if (defined($hex)) {
+        if ("" . $hex !~ /^[0-9A-Fa-f]{24}$/) { problem("an object id has 24 digits 0-9 and a-f, not '" . $hex . "'"); }
+        return MongoDB::Types::make("OID", "b" => core::pack("H*", "" . $hex));
+    }
+    if ($id_pid != core::getpid()) {
+        $id_pid = core::getpid();
+        $id_seed = core::random_bytes(5);
+        my array @n = core::unpack("N", core::byte(0) . core::random_bytes(3));
+        $id_count = $n[0];
+    }
+    $id_count = ($id_count + 1) & 16777215;
+    return MongoDB::Types::make("OID", "b" => core::pack("N", core::time()) . $id_seed . core::pack("Cn", $id_count >> 16, $id_count & 65535));
+}
+
+private func number(scalar $n, str $what) void {
+    if (!defined($n) || ref($n) || "" . $n !~ /^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i) { problem($what . " needs a number, not " . (defined($n) ? "'" . $n . "'" : "undef")); }
+}
+
+func date(scalar $seconds = undef) scalar {
+    my num $s = 0;
+    if (defined($seconds)) { number($seconds, "date"); $s = num($seconds); } else { $s = core::hires_time(); }
+    if (math::abs($s) > 9000000000000000.0) { problem("date: " . $seconds . " is out of range"); }
+    return MongoDB::Types::make("Time", "ms" => int(math::floor($s * 1000 + 0.5)));
+}
+
+func binary(str $bytes, int $subtype = 0) scalar {
+    if (length($bytes) != core::byte_length($bytes)) { problem("binary needs bytes, not characters"); }
+    if ($subtype < 0 || $subtype > 255) { problem("binary: the subtype must be 0 to 255"); }
+    return MongoDB::Types::make("Binary", "data" => $bytes, "subtype" => $subtype);
+}
+
+# goes through the stored form, so that wrong texts are found here
+func decimal(scalar $text) scalar { return MongoDB::Types::make("Decimal", "text" => MongoDB::BSON::decimal_text(MongoDB::BSON::decimal_bytes("" . ($text // "")))); }
+
+func regex(str $pattern, str $flags = "") scalar {
+    if ($flags !~ /^[ilmsux]*$/) { problem("regex: the flags can be i, l, m, s, u and x"); }
+    return MongoDB::Types::make("Regex", "pattern" => $pattern, "flags" => join("", sort(split("", $flags))));
+}
+
+func long(scalar $n) scalar {
+    if ("" . ($n // "") !~ /^-?\d{1,19}$/) { problem("long needs a whole number"); }
+    return MongoDB::Types::make("Int64", "n" => int($n));
+}
+
+func timestamp(int $seconds, int $increment) scalar {
+    if ($seconds < 0 || $seconds > 4294967295 || $increment < 0 || $increment > 4294967295) { problem("timestamp: two numbers of 32 bits"); }
+    return MongoDB::Types::make("Timestamp", "t" => $seconds, "i" => $increment);
+}
+
+func code(str $text, scalar $scope = undef) scalar {
+    if (defined($scope) && ref($scope) ne "HASH") { problem("code: the scope must be a reference to a hash"); }
+    return MongoDB::Types::make("Code", "code" => $text, "scope" => $scope);
+}
+
+func min_key() scalar { return MongoDB::Types::make("MinKey"); }
+func max_key() scalar { return MongoDB::Types::make("MaxKey"); }

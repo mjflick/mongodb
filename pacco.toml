@@ -1,0 +1,9 @@
+[package]
+name = "mongodb"
+version = "1.0.0"
+description = "Client for MongoDB: documents, queries, updates, aggregation, indexes, SCRAM login, TLS; after Perl's MongoDB"
+license = "GPL-2.0"
+keywords = ["mongodb", "bson", "database", "nosql"]
+owners = ["mjflick"]
+
+[dependencies]

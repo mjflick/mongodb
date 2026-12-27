@@ -1,0 +1,97 @@
+/*
+ This file is part of mongodb, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+MongoDB::Database - a database of MongoDB
+
+=head1 SYNOPSIS
+
+    use MongoDB;
+    my $db = MongoDB->connect("mongodb://localhost:27017")->get_database("shop");
+    my $r = $db->run_command([ping => 1]);
+    say($r->{"ok"});
+    say(join(" ", $db->collection_names()));
+
+=head1 DESCRIPTION
+
+=over 4
+
+=item name()
+
+=item get_collection(NAME), coll(NAME)
+
+A L<MongoDB::Collection>.
+
+=item collection_names()
+
+=item list_collections(FILTER)
+
+A L<MongoDB::Cursor> of hash references with C<name>, C<type>, C<options>.
+
+=item run_command([NAME =E<gt> VALUE, ...])
+
+Sends a command and gives its answer. The name of the command must come first; a hash reference works too, since the order is kept.
+
+=item aggregate(PIPELINE, OPTIONS)
+
+For stages that belong to a database, such as C<$currentOp>.
+
+=item drop()
+
+Deletes the database with all that is in it.
+
+=back
+
+=head1 SEE ALSO
+
+L<MongoDB>
+
+=cut
+
+package MongoDB::Database;
+
+use JSON;
+use MongoDB;
+use MongoDB::Collection;
+use MongoDB::Cursor;
+
+func new(str $class, scalar $client, str $name) scalar {
+    if ($name !~ /^[^\/\\. "\$\x00]{1,63}$/) { MongoDB::problem("'" . $name . "' is no name for a database"); }
+    my hash %s = ("client" => $client, "name" => $name);
+    return bless(\%s, $class);
+}
+
+func name(scalar $self) str { return $self->{"name"}; }
+func get_collection(scalar $self, str $name) scalar { return MongoDB::Collection->new($self->{"client"}, $self->{"name"}, $name); }
+func coll(scalar $self, str $name) scalar { return $self->get_collection($name); }
+
+func list_collections(scalar $self, scalar $filter = undef) scalar {
+    return MongoDB::Cursor->from_command($self->{"client"}, $self->{"name"}, "list of collections", ["listCollections", 1, "filter", $filter // {}, "cursor", {}]);
+}
+
+func collection_names(scalar $self) array { return map { $_->{"name"}; } $self->list_collections()->all(); }
+
+func run_command(scalar $self, scalar $command) scalar {
+    my array @c = ref($command) eq "HASH" ? %{$command} : (ref($command) eq "ARRAY" ? @{$command} : ());
+    if (!scalar(@c) || scalar(@c) % 2) { MongoDB::problem("run_command needs a reference to an array of pairs"); }
+    return $self->{"client"}->command($self->{"name"}, "command " . $c[0], \@c, 0);
+}
+
+func aggregate(scalar $self, scalar $pipeline, scalar $options = undef) scalar { return MongoDB::Collection::run_pipeline($self->{"client"}, $self->{"name"}, 1, $pipeline, $options // {}); }
+
+func drop(scalar $self) void { $self->{"client"}->command($self->{"name"}, "drop of " . $self->{"name"}, ["dropDatabase", 1], 3); }

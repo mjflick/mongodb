@@ -1,0 +1,132 @@
+/*
+ This file is part of mongodb, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+MongoDB::Types - values of MongoDB that Strada does not have
+
+=head1 SYNOPSIS
+
+    use MongoDB;
+    my $id = MongoDB::oid();
+    say($id->hex() . " made at " . $id->time());
+    my $d = MongoDB::decimal("19.90");
+    say($d->text());
+
+=head1 DESCRIPTION
+
+Made with the functions in L<MongoDB>, and found in the documents that come back:
+
+=over 4
+
+=item MongoDB::OID
+
+C<hex()>: 24 digits, C<bytes_of()>, C<time()>: seconds since 1970.
+
+=item MongoDB::Time
+
+C<epoch()>: seconds with parts, C<ms()>: whole milliseconds.
+
+=item MongoDB::Binary
+
+C<data()>, C<subtype()>.
+
+=item MongoDB::Regex
+
+C<pattern()>, C<flags()>.
+
+=item MongoDB::Decimal
+
+C<text()>. Exact, up to 34 digits; for calculating see L<Math::BigFloat>.
+
+=item MongoDB::Timestamp
+
+C<seconds()>, C<increment()>.
+
+=item MongoDB::Code
+
+C<code()>, C<scope()>: a hash reference or undef.
+
+=item MongoDB::Int64
+
+Only for sending: a number that must be stored with 64 bits. It comes back as an int.
+
+=item MongoDB::MinKey, MongoDB::MaxKey
+
+=back
+
+Two of these are different objects even when they say the same: compare C<$a-E<gt>hex() eq $b-E<gt>hex()>.
+
+=head1 SEE ALSO
+
+L<MongoDB>
+
+=cut
+
+package MongoDB::OID;
+
+func hex(scalar $self) str { my array @h = core::unpack("H*", $self->{"b"}); return "" . $h[0]; }
+func bytes_of(scalar $self) str { return $self->{"b"}; }
+func time(scalar $self) int { my array @n = core::unpack("N", core::byte_substr($self->{"b"}, 0, 4)); return $n[0]; }
+func TO_JSON(scalar $self) scalar { return { "\$oid" => $self->hex() }; }
+
+package MongoDB::Time;
+
+func ms(scalar $self) int { return $self->{"ms"}; }
+func epoch(scalar $self) num { return $self->{"ms"} / 1000; }
+func TO_JSON(scalar $self) scalar { return { "\$date" => { "\$numberLong" => "" . $self->{"ms"} } }; }
+
+package MongoDB::Binary;
+
+func data(scalar $self) str { return $self->{"data"}; }
+func subtype(scalar $self) int { return $self->{"subtype"}; }
+
+package MongoDB::Regex;
+
+func pattern(scalar $self) str { return $self->{"pattern"}; }
+func flags(scalar $self) str { return $self->{"flags"}; }
+
+package MongoDB::Decimal;
+
+func text(scalar $self) str { return $self->{"text"}; }
+func TO_JSON(scalar $self) scalar { return { "\$numberDecimal" => $self->{"text"} }; }
+
+package MongoDB::Timestamp;
+
+func seconds(scalar $self) int { return $self->{"t"}; }
+func increment(scalar $self) int { return $self->{"i"}; }
+
+package MongoDB::Code;
+
+func code(scalar $self) str { return $self->{"code"}; }
+func scope(scalar $self) scalar { return $self->{"scope"}; }
+
+package MongoDB::Int64;
+
+func value(scalar $self) int { return $self->{"n"}; }
+
+package MongoDB::MinKey;
+
+func is_min(scalar $self) int { return 1; }
+
+package MongoDB::MaxKey;
+
+func is_max(scalar $self) int { return 1; }
+
+package MongoDB::Types;
+
+func make(str $class, hash %h) scalar { return bless(\%h, "MongoDB::" . $class); }

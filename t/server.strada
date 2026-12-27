@@ -1,0 +1,185 @@
+/*
+ This file is part of mongodb, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+# Against a server: MONGODB_TEST_URI=mongodb://localhost:27017. Databases that begin with "strada_test_" are made and dropped, with users in them.
+# For TLS give tls=true&tlsCAFile=... in it. Without it there is nothing to do
+use IO::Socket::SSL;
+use JSON;
+use MongoDB;
+use Test;
+
+func ids(scalar $c) str { return join(",", map { $_->{"_id"}; } $c->all()); }
+
+func types(scalar $c) void {
+    my hash %d = ("_id" => 1, "i" => 5, "l" => 5000000000, "n" => 2.5, "whole" => num(3), "s" => "caf\x{E9} \x{4E2D}\x{1F600}\0x", "e" => "", "u" => undef, "t" => JSON::true(), "f" => JSON::false(),
+        "o" => MongoDB::oid("0123456789abcdef01234567"), "d" => MongoDB::date(1700000000.25), "b" => MongoDB::binary(core::byte(0) . core::byte(255)), "m" => MongoDB::decimal("-1.10"), "r" => qr/a.c/i,
+        "a" => [1, [2, {}], []], "h" => { z => 1, a => { b => "x" } }, "x" => MongoDB::long(7), "min" => MongoDB::min_key(), "max" => MongoDB::max_key(), "ts" => MongoDB::timestamp(5, 6), "k" => MongoDB::code("f()", { v => 1 }));
+    $c->insert_one(\%d);
+    my $g = $c->find_id(1);
+    Test::is(join(" ", keys(%{$g})), join(" ", keys(%d)), "the order of the fields");
+    Test::is($g->{"s"}, $d{"s"}, "characters");
+    Test::is($g->{"l"} + 1, 5000000001);
+    Test::is(typeof($g->{"whole"}) . typeof($g->{"i"}) . typeof($g->{"x"}), "numintint");
+    Test::is(JSON::encode([$g->{"t"}, $g->{"f"}, $g->{"u"}, $g->{"a"}, $g->{"h"}]), "[true,false,null,[1,[2,{}],[]],{\"z\":1,\"a\":{\"b\":\"x\"}}]");
+    Test::is(join("|", $g->{"o"}->hex(), $g->{"d"}->epoch(), $g->{"b"}->data(), $g->{"m"}->text(), $g->{"r"}->pattern(), $g->{"r"}->flags(), $g->{"ts"}->seconds(), $g->{"k"}->code(), $g->{"k"}->scope()->{"v"}),
+        join("|", "0123456789abcdef01234567", "1700000000.25", core::byte(0) . core::byte(255), "-1.10", "a.c", "i", 5, "f()", 1));
+    my str $all = join(",", map { my $t = $_; my $r = $c->aggregate([{ "\$project" => { t => { "\$type" => "\$" . $t } } }])->next(); $r->{"t"}; } ("i", "l", "n", "whole", "s", "u", "t", "o", "d", "b", "m", "r", "a", "h", "x", "min", "max", "ts", "k"));
+    Test::is($all, "int,long,double,double,string,null,bool,objectId,date,binData,decimal,regex,array,object,long,minKey,maxKey,timestamp,javascriptWithScope", "what the server says about the types");
+    Test::is($c->count_documents({ s => qr/^CAF/i }), 1, "a regular expression");
+    Test::is($c->count_documents({ o => $g->{"o"}, d => { "\$lt" => MongoDB::date() }, m => MongoDB::decimal("-1.1") }), 1);
+    $c->replace_one({ _id => 1 }, $g);
+    Test::is(MongoDB::BSON::encode($c->find_id(1)), MongoDB::BSON::encode($g), "back and forth");
+    $c->delete_one({ _id => 1 });
+}
+
+func write(scalar $client, scalar $c) void {
+    my hash %d = (a => 1);
+    my $r = $c->insert_one(\%d);
+    Test::is(ref($r->inserted_id()) . join("", keys(%d)), "MongoDB::OIDa");
+    Test::ok(math::abs($r->inserted_id()->time() - core::time()) < 5);
+    Test::is($c->find_one({ _id => $r->inserted_id() })->{"a"}, 1);
+    Test::throws(func () { $c->insert_one({ _id => $r->inserted_id() }); }, "^MongoDB: write to .*: E11000 duplicate key.* \\(11000 DuplicateKey\\)$");
+    Test::is($client->last_error()->{"code"} . $client->last_error()->{"name"}, "11000DuplicateKey");
+    $r = $c->update_one({ a => 1 }, { "\$set" => { a => 2 }, "\$inc" => { n => 1 } });
+    Test::is($r->matched_count() . $r->modified_count() . $r->upserted_count(), "110");
+    $r = $c->update_many({ a => 2 }, { "\$set" => { a => 2 } });
+    Test::is($r->matched_count() . $r->modified_count(), "10");
+    $r = $c->update_one({ _id => "new" }, [{ "\$set" => { x => { "\$concat" => ["a", "b"] } } }], { upsert => 1 });
+    Test::is($r->upserted_id() . $r->matched_count(), "new0", "upsert");
+    Test::is($c->find_id("new")->{"x"}, "ab");
+    Test::is($c->replace_one({ _id => "new" }, { y => 1 })->modified_count(), 1);
+    Test::ok(!exists($c->find_id("new")->{"x"}));
+    Test::is($c->find_one_and_update({ _id => "new" }, { "\$inc" => { y => 1 } })->{"y"}, 1);
+    Test::is($c->find_one_and_update({ _id => "new" }, { "\$inc" => { y => 1 } }, { returnDocument => "after", projection => { y => 1 } })->{"y"}, 3);
+    Test::is($c->find_one_and_replace({ _id => "new" }, { z => 1 }, { returnDocument => "after" })->{"z"}, 1);
+    Test::is($c->find_one_and_delete({ _id => "new" })->{"z"}, 1);
+    Test::ok(!defined($c->find_one_and_delete({ _id => "new" })) && !defined($c->find_id("new")));
+    Test::is($c->delete_many({})->deleted_count(), 1);
+
+    my str $big = "x" x 1000000;
+    $r = $c->insert_many([map { { _id => $_, big => $big }; } (1 .. 90)]);
+    Test::is($r->inserted_count() . " " . $c->count_documents({}), "90 90", "90 MB");
+    Test::is(scalar(my @all = $c->find({}, { projection => { _id => 1 } })->all()), 90);
+    my int $bytes = 0;
+    my $cur = $c->find();
+    while (defined(my $x = $cur->next())) { $bytes += length($x->{"big"}); }
+    Test::is($bytes, 90000000, "read again");
+    Test::throws(func () { $c->insert_one({ b => "x" x 17000000 }); }, "has 17000\\d* bytes");
+    $c->drop();
+
+    Test::throws(func () { $c->insert_many([{ _id => 1 }, { _id => 2 }, { _id => 1 }, { _id => 3 }]); }, "number 3 of 4: E11000");
+    my $e = $client->last_error();
+    Test::is($e->{"errors"}->[0]->{"index"} . $e->{"result"}->inserted_count() . join(",", keys(%{$e->{"result"}->inserted_ids()})), "220,1");
+    Test::throws(func () { $c->insert_many([{ _id => 1 }, { _id => 4 }, { _id => 2 }, { _id => 5 }], { ordered => 0 }); }, "number 1 of 4: .*and 1 more errors");
+    Test::is(ids($c->find()->sort({ _id => 1 })), "1,2,4,5");
+    $r = $c->bulk_write([insert_one => [{ _id => 10 }], insert_many => [{ _id => 11 }, { _id => 12 }], update_one => [{ _id => 1 }, { "\$set" => { a => 1 } }], update_many => [{}, { "\$set" => { q => 1 } }], update_one => [{ _id => 99 }, { "\$set" => { q => 1 } }, { upsert => 1 }], delete_one => [{ _id => 2 }], delete_many => [{ _id => { "\$gt" => 11 } }]]);
+    Test::is(join(" ", $r->inserted_count(), $r->matched_count(), $r->modified_count(), $r->upserted_id(), $r->upserted()->[0]->{"index"}, $r->deleted_count()), "3 8 8 99 5 3", "bulk_write");
+    $c->drop();
+    $c->drop();
+}
+
+func read(scalar $client, scalar $c) void {
+    $c->insert_many([map { { _id => $_, m => $_ % 10, t => "n" . $_ }; } (1 .. 1000)]);
+    Test::is(scalar(my @x = $c->find({ m => 3 })->all()), 100);
+    Test::is(ids($c->find({ m => 3 })->sort({ _id => -1 })->skip(2)->limit(3)), "973,963,953");
+    Test::is(scalar(@x = $c->find()->all()), 1000, "more than one piece");
+    Test::is(scalar(@x = $c->find()->limit(250)->batch_size(100)->all()), 250);
+    Test::is(scalar(@x = $c->find()->limit(-5)->all()), 5);
+    my $cur = $c->find({}, { sort => { _id => 1 }, batchSize => 7 });
+    Test::is(join(",", map { $cur->next()->{"_id"}; } (1 .. 10)), "1,2,3,4,5,6,7,8,9,10");
+    Test::throws(func () { $cur->limit(5); }, "has begun already");
+    $cur->reset();
+    Test::is($cur->next()->{"_id"} . $cur->has_next(), "11", "reset");
+    $cur = undef;
+    # the members of a replica set have cursors of their own, but not in this database
+    my $open = $client->db("admin")->aggregate([{ "\$currentOp" => { idleCursors => JSON::true() } }, { "\$match" => { ns => $c->full_name() } }]);
+    Test::is(scalar(@x = $open->all()), 0, "no cursor is left open");
+    Test::is(join(",", keys(%{$c->find_one({ _id => 5 }, { t => 1, _id => 0 })})), "t");
+    Test::ok(!defined($c->find_one({ _id => "5" })), "a text is no number");
+    Test::is($c->count_documents({ m => 1 }) . " " . $c->count_documents({ m => 1 }, { limit => 7, skip => 2 }) . " " . $c->count_documents({ m => 77 }) . " " . $c->estimated_document_count(), "100 7 0 1000");
+    Test::is(join(",", sort { $a <=> $b } $c->distinct("m", { _id => { "\$lte" => 3 } })->all()), "1,2,3");
+    my $a = $c->aggregate([{ "\$group" => { _id => "\$m", n => { "\$sum" => 1 } } }, { "\$sort" => { _id => 1 } }], { batchSize => 3 });
+    Test::is(join(",", map { $_->{"_id"} . ":" . $_->{"n"}; } $a->all()), join(",", map { $_ . ":100"; } (0 .. 9)));
+    $c->aggregate([{ "\$match" => { m => 1 } }, { "\$out" => "copy" }]);
+    Test::is($c->database()->coll("copy")->count_documents({}), 100, "\$out");
+    Test::throws(func () { $c->find({ a => { "\$foo" => 1 } })->next(); }, "^MongoDB: find in .*: unknown operator: \\\$foo \\(2 BadValue\\)");
+    Test::throws(func () { $c->find({ "\$where" => "sleep(300) || true" }, { maxTimeMS => 50 })->all(); }, "MaxTimeMSExpired");
+
+    my $i = $c->indexes();
+    Test::is($i->create_one({ m => 1, t => -1 }), "m_1_t_-1");
+    Test::is($i->create_one([t => 1], { unique => 1, name => "u" }), "u");
+    Test::is(join(",", map { $_->{"name"}; } $i->list()->all()), "_id_,m_1_t_-1,u");
+    Test::throws(func () { $c->insert_one({ t => "n5" }); }, "DuplicateKey");
+    Test::is(ids($c->find({ t => "n7" })->hint("u")), 7);
+    $i->drop_one("u");
+    $i->drop_all();
+    Test::is(scalar(@x = $i->list()->all()), 1);
+    my $n = $c->rename("other");
+    Test::is($n->full_name() . $n->count_documents({}) . $c->count_documents({}), $c->database()->name() . ".other10000");
+    Test::is(join(",", sort($c->database()->collection_names())), "copy,other");
+}
+
+func logins(str $uri, scalar $db) void {
+    my str $host = $uri;
+    $host =~ s{^mongodb://(?:[^/@]*@)?}{};
+    my array @p = split("\\?", $host);
+    my array @h = split("/", $p[0]);
+    my str $tail = scalar(@p) > 1 ? "&" . $p[1] : "";
+    foreach my $u (["o=n,e", "p\x{E4}ss:/\@%", "SCRAM-SHA-256"], ["two", "x\x{AD}\x{2168}y", "SCRAM-SHA-256"], ["old \x{E9}", "p\x{E4}ss", "SCRAM-SHA-1"]) {
+        $db->run_command([createUser => $u->[0], pwd => $u->[1], roles => ["readWrite"], mechanisms => [$u->[2]]]);
+        my $c = MongoDB->connect("mongodb://" . $h[0] . "/" . $db->name() . "?appName=x" . $tail, { username => $u->[0], password => $u->[1] });
+        my $s = $c->db("admin")->run_command([connectionStatus => 1])->{"authInfo"}->{"authenticatedUsers"};
+        Test::is($s->[0]->{"user"}, $u->[0], "login with " . $u->[2]);
+        $c = MongoDB->connect("mongodb://" . $h[0] . "/?authMechanism=" . $u->[2] . $tail, { username => $u->[0], password => $u->[1] . "x", db_name => $db->name() });
+        Test::throws(func () { $c->connect(); }, "^MongoDB: login as .*: Authentication failed. \\(18 AuthenticationFailed\\)");
+        $db->run_command([dropUser => $u->[0]]);
+    }
+    # NFKC makes IX of the one sign and nothing of the soft hyphen
+    Test::is(MongoDB::Scram::prepare("x\x{AD}\x{2168}y\x{A0}"), "xIXy ");
+}
+
+func main() int {
+    my $uri = core::getenv("MONGODB_TEST_URI");
+    if (!defined($uri) || $uri eq "") { return Test::skip_all("MONGODB_TEST_URI is not set"); }
+    my $client = MongoDB->connect($uri, { app_name => "strada test" });
+    my $db = $client->get_database("strada_test_" . core::getpid());
+    my $c = $db->get_collection("c");
+    try {
+        Test::ok($client->server()->{"maxWireVersion"} > 6);
+        types($c);
+        write($client, $c);
+        read($client, $c);
+        logins($uri, $db);
+        Test::ok(scalar(grep { $_ eq $db->name(); } $client->database_names()));
+        Test::is($db->run_command([ping => 1])->{"ok"}, 1);
+        Test::throws(func () { $db->run_command([noSuchThing => 1]); }, "^MongoDB: command noSuchThing: no such command.*\\(59 CommandNotFound\\)");
+        # a child has a connection of its own
+        core::flush(STDOUT);
+        my $cur = $db->coll("copy")->find({}, { batchSize => 2 });
+        $cur->next();
+        my int $pid = core::fork();
+        if ($pid == 0) { my int $ok = 0; try { $ok = $db->coll("copy")->count_documents({}) == 100; } catch ($e) { } core::_exit($ok ? 0 : 1); }
+        Test::is(core::waitpid($pid, 0), 0, "after fork");
+        Test::is(scalar(my @x = $cur->all()), 99);
+        core::usleep(1100000);
+        Test::is($db->coll("copy")->count_documents({}), 100, "after a pause");
+        $client->disconnect();
+        Test::is($db->coll("copy")->count_documents({}), 100, "a new connection");
+    } catch ($e) { Test::fail("stopped by: " . $e); }
+    $db->drop();
+    return Test::done_testing();
+}

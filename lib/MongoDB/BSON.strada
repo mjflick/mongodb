@@ -1,0 +1,315 @@
+/*
+ This file is part of mongodb, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+MongoDB::BSON - documents as bytes
+
+=head1 SYNOPSIS
+
+    use MongoDB::BSON;
+    my str $b = MongoDB::BSON::encode({ name => "x", n => [1, 2.5] });
+    my $d = MongoDB::BSON::decode($b);
+    say($d->{"n"}->[1]);      # 2.5
+
+=head1 DESCRIPTION
+
+What L<MongoDB> sends and stores; also useful for files made by mongodump.
+
+=over 4
+
+=item encode(HASHREF)
+
+Fields go out in the order of the hash. An int becomes 32 or 64 bits as it needs, a num a double, a text a string (characters, or bytes
+that are UTF-8; other bytes are thrown), undef null, C<JSON::true()> a boolean, a C<qr//> object a regular expression, and the objects of L<MongoDB::Types> what they say. A
+reference to an array of pairs, C<[a =E<gt> 1, b =E<gt> 2]>, is allowed for the document itself.
+
+=item decode(BYTES)
+
+Throws if anything is damaged. Texts are characters.
+
+=item decode_at(BYTES, POSITION, LENGTH)
+
+=back
+
+At most 100 levels.
+
+=head1 SEE ALSO
+
+L<MongoDB>, L<MongoDB::Types>
+
+=cut
+
+package MongoDB::BSON;
+
+use JSON;
+use MongoDB::Types;
+
+private func bad(str $why) void { throw "MongoDB: " . $why; }
+
+private func text(scalar $v, str $what) str {
+    my str $t = "" . $v;
+    if (length($t) == core::byte_length($t) && $t =~ /[^\x00-\x7F]/ && !utf8::decode($t)) { bad($what . " is not UTF-8; for other bytes there is MongoDB::binary"); }
+    return core::pack("a*", $t);
+}
+
+private func key_bytes(scalar $k) str {
+    my str $t = text($k, "the name of a field");
+    if (core::byte_index($t, "\0") >= 0) { bad("the name of a field has a NUL byte"); }
+    return $t . core::byte(0);
+}
+
+private func string(str $b) str { return core::pack("V", core::byte_length($b) + 1) . $b . core::byte(0); }
+
+private func no_nul(str $s, str $what) str {
+    my str $t = text($s, $what);
+    if (core::byte_index($t, "\0") >= 0) { bad($what . " has a NUL byte"); }
+    return $t . core::byte(0);
+}
+
+private func element(str $k, scalar $v, int $depth) str {
+    if (!defined($v)) { return "\x0A" . $k; }
+    my str $r = ref($v);
+    if ($r eq "") {
+        if (JSON::is_bool($v)) { return "\x08" . $k . core::byte($v ? 1 : 0); }
+        my str $t = typeof($v);
+        if ($t eq "int") { return $v >= -2147483648 && $v <= 2147483647 ? "\x10" . $k . core::pack("l<", $v) : "\x12" . $k . core::pack("q<", $v); }
+        if ($t eq "num") { return "\x01" . $k . core::pack("d<", $v); }
+        return "\x02" . $k . string(text($v, "a text"));
+    }
+    if (JSON::is_bool($v)) { return "\x08" . $k . core::byte($v ? 1 : 0); }
+    if ($r eq "HASH") { return "\x03" . $k . document($v, $depth + 1); }
+    if ($r eq "ARRAY") {
+        if ($depth >= 100) { bad("a document of more than 100 levels"); }
+        my str $b = "";
+        my int $i = 0;
+        foreach my $x (@{$v}) { $b .= element($i . core::byte(0), $x, $depth + 1); $i++; }
+        return "\x04" . $k . core::pack("V", core::byte_length($b) + 5) . $b . core::byte(0);
+    }
+    if ($r eq "MongoDB::OID") { return "\x07" . $k . $v->{"b"}; }
+    if ($r eq "MongoDB::Time") { return "\x09" . $k . core::pack("q<", $v->{"ms"}); }
+    if ($r eq "MongoDB::Int64") { return "\x12" . $k . core::pack("q<", $v->{"n"}); }
+    if ($r eq "MongoDB::Binary") {
+        my str $d = $v->{"data"};
+        if ($v->{"subtype"} == 2) { $d = core::pack("V", core::byte_length($d)) . $d; }
+        return "\x05" . $k . core::pack("VC", core::byte_length($d), $v->{"subtype"}) . $d;
+    }
+    if ($r eq "MongoDB::Regex") { return "\x0B" . $k . no_nul($v->{"pattern"}, "a regular expression") . no_nul($v->{"flags"}, "the flags of a regular expression"); }
+    if ($r eq "Regexp") {
+        my str $q = "" . $v;
+        if ($q !~ /^\(\?\^([a-z]*):(.*)\)$/s) { bad("a regular expression that cannot be sent"); }
+        my str $p = "" . $2;
+        my str $f = join("", sort(grep { $_ ne "n"; } split("", "" . $1)));
+        return "\x0B" . $k . no_nul($p, "a regular expression") . no_nul($f, "the flags");
+    }
+    if ($r eq "MongoDB::Decimal") { return "\x13" . $k . decimal_bytes($v->{"text"}); }
+    if ($r eq "MongoDB::Timestamp") { return "\x11" . $k . core::pack("VV", $v->{"i"}, $v->{"t"}); }
+    if ($r eq "MongoDB::Code") {
+        my str $c = string(text($v->{"code"}, "code"));
+        if (!defined($v->{"scope"})) { return "\x0D" . $k . $c; }
+        my str $s = document($v->{"scope"}, $depth + 1);
+        return "\x0F" . $k . core::pack("V", core::byte_length($c) + core::byte_length($s) + 4) . $c . $s;
+    }
+    if ($r eq "MongoDB::MinKey") { return core::byte(255) . $k; }
+    if ($r eq "MongoDB::MaxKey") { return "\x7F" . $k; }
+    bad("a " . $r . " cannot be stored");
+    return "";
+}
+
+private func document(scalar $h, int $depth) str {
+    if ($depth > 100) { bad("a document of more than 100 levels"); }
+    my str $b = "";
+    foreach my str $k (keys(%{$h})) { $b .= element(key_bytes($k), $h->{$k}, $depth); }
+    return core::pack("V", core::byte_length($b) + 5) . $b . core::byte(0);
+}
+
+func encode(scalar $d) str {
+    if (ref($d) eq "ARRAY") {
+        if (scalar(@{$d}) % 2) { bad("a document from an array needs pairs"); }
+        my str $b = "";
+        for (my int $i = 0; $i < scalar(@{$d}); $i += 2) { $b .= element(key_bytes($d->[$i] // ""), $d->[$i + 1], 0); }
+        return core::pack("V", core::byte_length($b) + 5) . $b . core::byte(0);
+    }
+    if (ref($d) ne "HASH") { bad("a document must be a reference to a hash, not " . (defined($d) ? (ref($d) ne "" ? "a " . ref($d) : "'" . $d . "'") : "undef")); }
+    return document($d, 0);
+}
+
+# ---- reading ----
+
+private func damaged() void { throw "MongoDB: a damaged document"; }
+
+private func int32_at(str $d, int $p) int {
+    my int $v = core::get_byte($d, $p) | core::get_byte($d, $p + 1) << 8 | core::get_byte($d, $p + 2) << 16 | core::get_byte($d, $p + 3) << 24;
+    return $v > 2147483647 ? $v - 4294967296 : $v;
+}
+
+private func string_at(str $d, int $p, int $n) str {
+    my str $t = core::byte_substr($d, $p, $n);
+    utf8::decode($t);
+    return $t;
+}
+
+# a document from P on, which may go to END at most: [value, position after it]
+private func read_document(str $d, int $p, int $end, int $list, int $depth) scalar {
+    if ($depth > 100 || $end - $p < 5) { damaged(); }
+    my int $n = int32_at($d, $p);
+    if ($n < 5 || $n > $end - $p || core::get_byte($d, $p + $n - 1) != 0) { damaged(); }
+    my int $e = $p + $n - 1;
+    $p += 4;
+    my hash %h = ();
+    my array @l = ();
+    while ($p < $e) {
+        my int $t = core::get_byte($d, $p);
+        my int $z = core::byte_index($d, "\0", $p + 1);
+        if ($z < 0 || $z >= $e) { damaged(); }
+        my str $k = $list ? "" : string_at($d, $p + 1, $z - $p - 1);
+        $p = $z + 1;
+        my int $left = $e - $p;
+        my $v = undef;
+        if ($t == 2 || $t == 13 || $t == 14) {
+            if ($left < 5) { damaged(); }
+            my int $s = int32_at($d, $p);
+            if ($s < 1 || $s > $left - 4 || core::get_byte($d, $p + 3 + $s) != 0) { damaged(); }
+            $v = string_at($d, $p + 4, $s - 1);
+            $p += 4 + $s;
+            if ($t == 13) { $v = MongoDB::Types::make("Code", "code" => $v, "scope" => undef); }
+        }
+        elsif ($t == 16) { if ($left < 4) { damaged(); } $v = int32_at($d, $p); $p += 4; }
+        elsif ($t == 3 || $t == 4) {
+            my $r = read_document($d, $p, $e, $t == 4 ? 1 : 0, $depth + 1);
+            $v = $r->[0];
+            $p = $r->[1];
+        }
+        elsif ($t == 7) { if ($left < 12) { damaged(); } $v = MongoDB::Types::make("OID", "b" => core::byte_substr($d, $p, 12)); $p += 12; }
+        elsif ($t == 1 || $t == 9 || $t == 17 || $t == 18) {
+            if ($left < 8) { damaged(); }
+            my array @x = core::unpack($t == 1 ? "d<" : ($t == 17 ? "VV" : "q<"), core::byte_substr($d, $p, 8));
+            $v = $t == 9 ? MongoDB::Types::make("Time", "ms" => $x[0]) : ($t == 17 ? MongoDB::Types::make("Timestamp", "i" => $x[0], "t" => $x[1]) : $x[0]);
+            $p += 8;
+        }
+        elsif ($t == 8) { if ($left < 1 || core::get_byte($d, $p) > 1) { damaged(); } $v = core::get_byte($d, $p) ? JSON::true() : JSON::false(); $p++; }
+        elsif ($t == 10 || $t == 6) { }
+        elsif ($t == 5) {
+            if ($left < 5) { damaged(); }
+            my int $s = int32_at($d, $p);
+            my int $sub = core::get_byte($d, $p + 4);
+            if ($s < 0 || $s > $left - 5) { damaged(); }
+            my str $b = core::byte_substr($d, $p + 5, $s);
+            if ($sub == 2) { if ($s < 4 || int32_at($b, 0) != $s - 4) { damaged(); } $b = core::byte_substr($b, 4, $s - 4); }
+            $v = MongoDB::Types::make("Binary", "data" => $b, "subtype" => $sub);
+            $p += 5 + $s;
+        }
+        elsif ($t == 11) {
+            my int $a = core::byte_index($d, "\0", $p);
+            my int $b = $a < 0 ? -1 : core::byte_index($d, "\0", $a + 1);
+            if ($a < 0 || $b < 0 || $b >= $e) { damaged(); }
+            $v = MongoDB::Types::make("Regex", "pattern" => string_at($d, $p, $a - $p), "flags" => string_at($d, $a + 1, $b - $a - 1));
+            $p = $b + 1;
+        }
+        elsif ($t == 19) { if ($left < 16) { damaged(); } $v = MongoDB::Types::make("Decimal", "text" => decimal_text(core::byte_substr($d, $p, 16))); $p += 16; }
+        elsif ($t == 15) {
+            if ($left < 14) { damaged(); }
+            my int $all = int32_at($d, $p);
+            my int $s = int32_at($d, $p + 4);
+            if ($all > $left || $s < 1 || $s > $all - 13 || core::get_byte($d, $p + 7 + $s) != 0) { damaged(); }
+            my $r = read_document($d, $p + 8 + $s, $p + $all, 0, $depth + 1);
+            if ($r->[1] != $p + $all) { damaged(); }
+            $v = MongoDB::Types::make("Code", "code" => string_at($d, $p + 8, $s - 1), "scope" => $r->[0]);
+            $p += $all;
+        }
+        elsif ($t == 12) {
+            # a DBPointer, long out of use: its two parts
+            if ($left < 17) { damaged(); }
+            my int $s = int32_at($d, $p);
+            if ($s < 1 || $s > $left - 16) { damaged(); }
+            $v = { "\$ref" => string_at($d, $p + 4, $s - 1), "\$id" => MongoDB::Types::make("OID", "b" => core::byte_substr($d, $p + 4 + $s, 12)) };
+            $p += 16 + $s;
+        }
+        elsif ($t == 255) { $v = MongoDB::Types::make("MinKey"); }
+        elsif ($t == 127) { $v = MongoDB::Types::make("MaxKey"); }
+        else { damaged(); }
+        if ($list) { push(@l, $v); } else { $h{$k} = $v; }
+    }
+    if ($p != $e) { damaged(); }
+    return [$list ? \@l : \%h, $e + 1];
+}
+
+func decode_at(str $bytes, int $p, int $n) scalar {
+    if ($p < 0 || $n < 5 || $p + $n > core::byte_length($bytes)) { damaged(); }
+    my $r = read_document($bytes, $p, $p + $n, 0, 0);
+    if ($r->[1] != $p + $n) { damaged(); }
+    return $r->[0];
+}
+
+func decode(str $bytes) scalar { return decode_at($bytes, 0, core::byte_length($bytes)); }
+
+# ---- decimal numbers of 128 bits: sign, 14 bits of exponent, 113 bits of digits ----
+
+func decimal_bytes(str $t) str {
+    my str $s = lc($t);
+    my int $neg = $s =~ /^-/ ? 1 : 0;
+    $s =~ s/^[+-]//;
+    if ($s =~ /^nan$/) { return core::pack("VVVV", 0, 0, 0, 2080374784); }
+    if ($s =~ /^inf(?:inity)?$/) { return core::pack("VVVV", 0, 0, 0, 2013265920 + $neg * 2147483648); }
+    if ($s !~ /^(\d*)(?:\.(\d*))?(?:e([+-]?\d{1,9}))?$/) { bad("'" . $t . "' is no decimal number"); }
+    my str $whole = "" . ($1 // "");
+    my str $part = "" . ($2 // "");
+    my int $exp = int($3 // 0) - length($part);
+    my str $n = $whole . $part;
+    if ($n eq "") { bad("'" . $t . "' is no decimal number"); }
+    $n =~ s/^0+(?=.)//;
+    while ((length($n) > 34 || $exp < -6176) && $n =~ /0$/ && length($n) > 1) { $n = substr($n, 0, length($n) - 1); $exp++; }
+    if ($n eq "0") { $exp = $exp < -6176 ? -6176 : ($exp > 6111 ? 6111 : $exp); }
+    while ($exp > 6111 && length($n) < 34) { $n .= "0"; $exp--; }
+    if (length($n) > 34) { bad("'" . $t . "' has more than 34 digits"); }
+    if ($exp < -6176 || $exp > 6111) { bad("'" . $t . "' is too large or too small"); }
+    my array @w = (0, 0, 0, 0);
+    foreach my str $c (split("", $n)) {
+        my int $carry = int($c);
+        for (my int $i = 0; $i < 4; $i++) { my int $x = $w[$i] * 10 + $carry; $w[$i] = $x & 4294967295; $carry = $x >> 32; }
+    }
+    return core::pack("VVVV", $w[0], $w[1], $w[2], $w[3] | ($exp + 6176) << 17 | $neg << 31);
+}
+
+func decimal_text(str $b) str {
+    my array @w = core::unpack("VVVV", $b);
+    my int $h = $w[3];
+    my str $sign = $h >> 31 ? "-" : "";
+    my int $top = $h >> 26 & 31;
+    if ($top == 31) { return "NaN"; }
+    if ($top == 30) { return $sign . "Infinity"; }
+    my int $exp = ($h >> 17 & 16383) - 6176;
+    my str $n = "";
+    if (($h >> 29 & 3) == 3) { $exp = ($h >> 15 & 16383) - 6176; $n = "0"; }
+    else {
+        $w[3] = $h & 131071;
+        while ($w[0] || $w[1] || $w[2] || $w[3]) {
+            my int $rest = 0;
+            for (my int $i = 3; $i >= 0; $i--) { my int $x = $rest << 32 | $w[$i]; $w[$i] = int($x / 1000000000); $rest = $x % 1000000000; }
+            $n = sprintf("%09d", $rest) . $n;
+        }
+        $n =~ s/^0+//;
+        if ($n eq "" || length($n) > 34) { $n = "0"; }
+    }
+    my int $sci = $exp + length($n) - 1;
+    if ($exp > 0 || $sci < -6) {
+        return $sign . substr($n, 0, 1) . (length($n) > 1 ? "." . substr($n, 1) : "") . "E" . ($sci >= 0 ? "+" : "") . $sci;
+    }
+    if ($exp == 0) { return $sign . $n; }
+    my int $dot = length($n) + $exp;
+    return $sign . ($dot > 0 ? substr($n, 0, $dot) . "." . substr($n, $dot) : "0." . "0" x (0 - $dot) . $n);
+}
